@@ -17,6 +17,38 @@ say()  { printf '%s==>%s %s\n' "$c_grn$c_bold" "$c_off" "$*"; }
 warn() { printf '%sWARNING:%s %s\n' "$c_ylw$c_bold" "$c_off" "$*"; }
 die()  { printf '%sERROR:%s %s\n' "$c_red$c_bold" "$c_off" "$*" >&2; exit 1; }
 
+# Read a secret into $1 with prompt $2, echoing '*' per character on a TTY
+read_masked() {
+    local var=$1 prompt=$2 val="" ch=""
+    printf '%s' "$prompt" >&2
+    if [ ! -t 0 ]; then
+        IFS= read -rs val || true
+        printf '\n' >&2
+        printf -v "$var" '%s' "$val"
+        return 0
+    fi
+    while IFS= read -rsn1 ch; do
+        case "$ch" in
+            "") break ;;
+            $'\x7f'|$'\x08')
+                if [ -n "$val" ]; then
+                    val=${val%?}
+                    printf '\b \b' >&2
+                fi ;;
+            $'\x15')
+                while [ -n "$val" ]; do
+                    val=${val%?}
+                    printf '\b \b' >&2
+                done ;;
+            *)
+                val+=$ch
+                printf '*' >&2 ;;
+        esac
+    done
+    printf '\n' >&2
+    printf -v "$var" '%s' "$val"
+}
+
 # Find the backing block device for / and whether it is LUKS-encrypted.
 detect_root() {
     local src type backing
@@ -322,8 +354,8 @@ EOF
     fi
     local p1 p2
     while :; do
-        read -rsp "New disk encryption passphrase: " p1; echo
-        read -rsp "Repeat disk encryption passphrase: " p2; echo
+        read_masked p1 "New disk encryption passphrase: "
+        read_masked p2 "Repeat disk encryption passphrase: "
         [[ -n $p1 && $p1 == "$p2" ]] && break
         echo "Passphrases were empty or did not match. Try again."
     done

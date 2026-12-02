@@ -1,1 +1,3 @@
 %wheel ALL=(ALL:ALL) ALL
+# Show '*' feedback when typing passwords (helpful on detachable tablet keyboards)
+Defaults pwfeedback

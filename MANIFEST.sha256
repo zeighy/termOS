@@ -15,7 +15,7 @@ c169c90b9149e91bd3735ccb51029b10987fa9b2512ea30c0a6d1591d90a931b  rootfs/etc/ske
 a7aa6e314ee3e9b3f0a513b9454c268acc46ed8a6002f566008ac94d098b5fb3  rootfs/etc/skel/.config/mako/config
 35100b34e234a2dfd117af2a0b109b9d52b36f155eda57a15d0b99d3521a7224  rootfs/etc/skel/.config/mimeapps.list
 eae5e966dbd5b1d530b7b303d33b9f72e4269fc7f4ce17c5d21ccc9904e5490c  rootfs/etc/skel/.config/mpv/mpv.conf
-65ae53cdc6fd4d323e8bab7796c0f743744d181897a349bccdc2e4259cf60cfc  rootfs/etc/sudoers.d/10-wheel
+b6db5baa212753422641a976a72742d724ffe8d52a4dbc73d12ff42858ea19cc  rootfs/etc/sudoers.d/10-wheel
 3d43c35d510c96805c56082f826312a0f77935e08b2231d779d244ed8dbde289  rootfs/etc/sudoers.d/11-termos-helper
 651ee4739091f16aef2997fe9f4f3be18f876d664f48c5bcef84982eb5bd67e2  rootfs/etc/sysctl.d/99-termos.conf
 c17fcf385f7482e48a18700cdb9566dc624a7755b0b5a317898e1054a8c32ba4  rootfs/etc/systemd/journald.conf.d/termos.conf
@@ -42,7 +42,7 @@ afff5397b19a1db729dcf8bb94e56bb20a3dde1729614f72e9683f24201ac7d0  rootfs/usr/loc
 34291fabca088208b1631f13ca8de22188111bf8c8e30829ea1f75f8a7550ef1  rootfs/usr/local/bin/termos-connect
 02a06e6010aa3c6a8d31b70c28c564cd941d68a727dfbf25720dd97bde38b60a  rootfs/usr/local/bin/termos-console
 881f9842fce87e120550457f9b6a6131d38be2272f64c5c6cc33397ed7ee0150  rootfs/usr/local/bin/termos-display-setup
-c9b6b534fc292623bb40ed859c56f0dc9a1886748fab17d13c5210d8243dc58a  rootfs/usr/local/bin/termos-encrypt
+2248d4ca864204f1ac83ff328d2b6c346e0005ec3b31d2bfd67039090c6c0dde  rootfs/usr/local/bin/termos-encrypt
 08bf5e3f1cc96c22f86fb0d2bfb0948cce9bbff6ec831cdf175966bc5ce1fc17  rootfs/usr/local/bin/termos-gate
 f788d803c2c5d2658add047460a13ae85c0d681e617fbc238654dfc0506015aa  rootfs/usr/local/bin/termos-idle
 7528f3dfecf4edd7c2a0cb7cf29ea7f058c45d94421874af14dbf2fbe383e1e8  rootfs/usr/local/bin/termos-key
