@@ -25,7 +25,7 @@ SHIM_DIR=/usr/local/share/termos/shim
 ESP=/boot
 UKI_PATH="$ESP/EFI/Linux/termos-linux.efi"
 SD_BOOT_SRC=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
-SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e7da2bd1e7de
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 DEFAULT_MOK_PW=termos
 
 c_bold=$'\e[1m'; c_red=$'\e[31m'; c_grn=$'\e[32m'; c_ylw=$'\e[33m'; c_off=$'\e[0m'
@@ -35,7 +35,13 @@ die()  { printf '%sERROR:%s %s\n' "$c_red$c_bold" "$c_off" "$*" >&2; exit 1; }
 
 # ---- state helpers ----------------------------------------------------------
 fw_bits() { cat /sys/firmware/efi/fw_platform_size 2>/dev/null || true; }
-secure_boot_on() { [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' ')" = 1 ]; }
+secure_boot_on() {
+    if [ -r "$SB_VAR" ]; then
+        [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' \n')" = 1 ]
+        return $?
+    fi
+    command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'
+}
 
 shim_configured() {
     [ -f "$MOK_CRT" ] && [ -f "$MOK_DER" ] && [ -f /etc/kernel/uki.conf ]

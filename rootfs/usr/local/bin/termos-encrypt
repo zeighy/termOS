@@ -86,10 +86,16 @@ EOF
 # Bound to PCR 7 (Secure Boot state) — and on UKI+Secure Boot installs, also to
 # signed PCR 11 policies (/etc/termos/secureboot/tpm2-pcr-public.pem) so foreign
 # Microsoft-signed live USBs cannot unlock the disk and kernel updates keep working.
-SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e7da2bd1e7de
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 DEFAULT_PCR_PUB=/etc/termos/secureboot/tpm2-pcr-public.pem
 tpm2_present() { [ -e /dev/tpmrm0 ]; }
-secure_boot_on() { [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' ')" = 1 ]; }
+secure_boot_on() {
+    if [ -r "$SB_VAR" ]; then
+        [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' \n')" = 1 ]
+        return $?
+    fi
+    command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'
+}
 
 tpm2_note() {   # plain text: the installer shows it in a dialog
     cat <<EOF
