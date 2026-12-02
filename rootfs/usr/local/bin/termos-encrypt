@@ -57,7 +57,7 @@ detect_root() {
     [ -b "$src" ] || return 1
     type=$(lsblk -no TYPE "$src" 2>/dev/null | head -n1)
     if [ "$type" = crypt ]; then
-        backing=$(lsblk -snpo NAME,TYPE "$src" 2>/dev/null | awk '$2=="part"||$2=="disk"{print $1; exit}')
+        backing=$(lsblk -rsnpo NAME,TYPE "$src" 2>/dev/null | awk '$2=="part"||$2=="disk"{print $1; exit}')
         echo "encrypted ${backing:-$src} $src"
         return 0
     fi
@@ -86,10 +86,16 @@ EOF
 # Bound to PCR 7 (Secure Boot state) — and on UKI+Secure Boot installs, also to
 # signed PCR 11 policies (/etc/termos/secureboot/tpm2-pcr-public.pem) so foreign
 # Microsoft-signed live USBs cannot unlock the disk and kernel updates keep working.
-SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e7da2bd1e7de
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 DEFAULT_PCR_PUB=/etc/termos/secureboot/tpm2-pcr-public.pem
 tpm2_present() { [ -e /dev/tpmrm0 ]; }
-secure_boot_on() { [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' ')" = 1 ]; }
+secure_boot_on() {
+    if [ -r "$SB_VAR" ]; then
+        [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' \n')" = 1 ]
+        return $?
+    fi
+    command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi 'SecureBoot enabled'
+}
 
 tpm2_note() {   # plain text: the installer shows it in a dialog
     cat <<EOF
@@ -223,10 +229,12 @@ set_cmdline_tpm2() {   # </etc/kernel/cmdline> on|off
 }
 
 set_boot_tpm2() {   # <root prefix ("" or /mnt)> on|off
-    local root=$1 mode=$2
+    local root=$1 mode=$2 before="" after=""
     if [ -f "$root/etc/kernel/cmdline" ] && [ -f "$root/etc/kernel/uki.conf" ]; then
+        before=$(cat "$root/etc/kernel/cmdline" 2>/dev/null || true)
         set_cmdline_tpm2 "$root/etc/kernel/cmdline" "$mode" || return 1
-        if [ -z "$root" ]; then
+        after=$(cat "$root/etc/kernel/cmdline" 2>/dev/null || true)
+        if [ -z "$root" ] && [ "$before" != "$after" ]; then
             say "Rebuilding signed Unified Kernel Image"
             mkinitcpio -P || return 1
         fi
@@ -497,7 +505,8 @@ while :; do
     echo "  2) Add a recovery key (recommended backup if you forget the passphrase)"
     if tpm2_present; then
         if (( tpm_on )); then
-            echo "  3) Turn off TPM2 unlock (ask for the passphrase at every boot)"
+            echo "  3) Re-enroll TPM2 unlock (use after enabling Secure Boot or a firmware update)"
+            echo "  4) Turn off TPM2 unlock (ask for the passphrase at every boot)"
         else
             echo "  3) Turn on TPM2 unlock (start without typing the passphrase)"
         fi
@@ -513,22 +522,26 @@ while :; do
             systemd-cryptenroll --recovery-key "$backing" || true ;;
         3)
             tpm2_present || continue
-            if (( tpm_on )); then
-                if systemd-cryptenroll --wipe-slot=tpm2 "$backing"; then
-                    set_boot_tpm2 "" off || true
-                    say "TPM2 unlock is off. Every boot asks for the disk passphrase again."
-                fi
-                continue
-            fi
             echo
             tpm2_note
             echo
-            read -rp "Turn on TPM2 unlock? [y/N] " yn
-            [[ $yn =~ ^[Yy]$ ]] || continue
+            if (( tpm_on )); then
+                read -rp "Re-enroll TPM2 unlock for the current Secure Boot state? [Y/n] " yn
+                [[ -z $yn || $yn =~ ^[Yy]$ ]] || continue
+            else
+                read -rp "Turn on TPM2 unlock? [y/N] " yn
+                [[ $yn =~ ^[Yy]$ ]] || continue
+            fi
             echo "Enter the current disk passphrase when asked."
             if setup_tpm2 "$backing"; then
                 set_boot_tpm2 "" on || warn "could not update boot configuration"
-                say "TPM2 unlock is on. It takes effect from the next start."
+                say "TPM2 unlock is ready. It takes effect from the next start."
+            fi ;;
+        4)
+            ( tpm2_present && (( tpm_on )) ) || continue
+            if systemd-cryptenroll --wipe-slot=tpm2 "$backing"; then
+                set_boot_tpm2 "" off || true
+                say "TPM2 unlock is off. Every boot asks for the disk passphrase again."
             fi ;;
         q|Q)
             exit 0 ;;

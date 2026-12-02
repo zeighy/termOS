@@ -89,12 +89,12 @@ sudo dd if=out/termos-*.iso of=/dev/sdX bs=4M status=progress oflag=sync
    chose). Nothing is changed until you
    confirm the summary; then **the selected disk is wiped completely.**
 4. Let it power off, then remove the USB (not before: the installer runs
-   from it) and switch on. On 64-bit UEFI devices, a blue *Perform MOK
-   management* screen appears once on the first start: pick **Enroll MOK ›
-   Continue › Yes**, enter `termos`, then **Reboot**. After that, it boots to
-   the lock screen (and you can re-enable Secure Boot in firmware setup
-   anytime); the PIN opens the desktop, and a short Welcome guide runs the
-   first time.
+   from it). On 64-bit UEFI devices, open firmware setup, **turn Secure Boot
+   back ON**, and Save & Exit; on the blue *Perform MOK management* screen
+   (press any key if a countdown shows), pick **Enroll MOK › Continue › Yes**,
+   enter `termos`, then **Reboot**. After that, it boots to the lock screen
+   with Secure Boot active; the PIN opens the desktop, and a short Welcome
+   guide runs the first time.
 
 ### If the installer stops before erasing
 
