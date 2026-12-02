@@ -197,11 +197,41 @@ text() {
     done
 }
 # secret <var> <question>
+read_masked() {
+    local var=$1 prompt=$2 val="" ch=""
+    printf '%s' "$prompt" >&2
+    if [ ! -t 0 ]; then
+        IFS= read -rs val || true
+        printf '\n' >&2
+        printf -v "$var" '%s' "$val"
+        return 0
+    fi
+    while IFS= read -rsn1 ch; do
+        case "$ch" in
+            "") break ;;
+            $'\x7f'|$'\x08')
+                if [ -n "$val" ]; then
+                    val=${val%?}
+                    printf '\b \b' >&2
+                fi ;;
+            $'\x15')
+                while [ -n "$val" ]; do
+                    val=${val%?}
+                    printf '\b \b' >&2
+                done ;;
+            *)
+                val+=$ch
+                printf '*' >&2 ;;
+        esac
+    done
+    printf '\n' >&2
+    printf -v "$var" '%s' "$val"
+}
 secret() {
     local v
     while :; do
         if (( TUI )); then v=$(wt --passwordbox "$2" 10 "$W") || { stop_or_go_on; continue; }
-        else read -rsp "$2: " v; echo; fi
+        else read_masked v "$2: "; fi
         printf -v "$1" '%s' "$v"; return 0
     done
 }
