@@ -106,8 +106,11 @@ pipewire-pulse
 pipewire-alsa
 wireplumber
 
-# --- boot splash ---
+# --- boot splash & Secure Boot ---
 plymouth
+systemd-ukify
+sbsigntools
+mokutil
 
 # --- fonts ---
 ttf-dejavu

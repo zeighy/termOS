@@ -164,7 +164,7 @@ if [ -r /var/lib/termos/managed-files ]; then
         case $rel in
             etc/skel/*|etc/termos/power.conf|etc/termos/source|etc/termos/version|\
             etc/termos/console-rotation|etc/termos/session.env|etc/termos/update.pub|\
-            etc/systemd/logind.conf.d/termos.conf) continue ;;
+            etc/termos/secureboot/*|etc/systemd/logind.conf.d/termos.conf) continue ;;
             etc/systemd/system/*)
                 sudo systemctl disable --now "${rel##*/}" 2>/dev/null || true ;;
         esac
@@ -178,6 +178,10 @@ sudo install -Dm644 "$tmp/managed-files" /var/lib/termos/managed-files
 
 say "Enabling system services"
 sudo /usr/local/bin/termos-system-setup --now || die "setting up the system services failed"
+# Keep Microsoft-signed shim updated on Secure Boot installs when shim.conf bumps version
+if [ -f /etc/termos/secureboot/mok.crt ] && [ -x /usr/local/bin/termos-secureboot ]; then
+    sudo /usr/local/bin/termos-secureboot --sync-shim || true
+fi
 
 say "Updating your desktop configuration"
 # /etc/skel still holds the version shipped last time, so for each file:

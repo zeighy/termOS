@@ -24,6 +24,7 @@ iso_publisher="termOS"
 iso_application="termOS install medium"
 file_permissions+=(["/usr/local/bin/termos-install"]="0:0:755")
 file_permissions+=(["/usr/local/bin/termos-encrypt"]="0:0:755")
+file_permissions+=(["/usr/local/bin/termos-secureboot"]="0:0:755")
 file_permissions+=(["/usr/local/bin/termos-console"]="0:0:755")
 file_permissions+=(["/usr/local/bin/termos-menu"]="0:0:755")
 file_permissions+=(["/usr/local/bin/termos-wifi"]="0:0:755")
@@ -33,6 +34,9 @@ if [[ $FLAVOR == online ]]; then
     echo 'iso_name="termos-online"' >> "$PROFILE/profiledef.sh"
     echo 'iso_application="termOS online install medium"' >> "$PROFILE/profiledef.sh"
 fi
+
+# Live USB needs mokutil to queue MOK enrollment during installation
+grep -qx 'mokutil' "$PROFILE/packages.x86_64" || echo 'mokutil' >> "$PROFILE/packages.x86_64"
 
 AIR=$PROFILE/airootfs
 # releng holds pacman-init (and the rest of boot) until internet time sync, with no
@@ -56,10 +60,15 @@ install -Dm644 "$SRC/rootfs/etc/systemd/system/termos-console.service" "$AIR/etc
 ln -sf /etc/systemd/system/termos-console.service "$AIR/etc/systemd/system/multi-user.target.wants/termos-console.service"
 install -Dm755 "$SRC/installer/termos-install" "$AIR/usr/local/bin/termos-install"
 install -Dm755 "$SRC/rootfs/usr/local/bin/termos-encrypt" "$AIR/usr/local/bin/termos-encrypt"
+install -Dm755 "$SRC/rootfs/usr/local/bin/termos-secureboot" "$AIR/usr/local/bin/termos-secureboot"
 mkdir -p "$AIR/opt/termos"
 cp "$SRC/packages.x86_64" "$AIR/opt/termos/"
 echo "${TERMOS_VERSION:-dev}" > "$AIR/opt/termos/version"
 cp -a "$SRC/rootfs" "$AIR/opt/termos/rootfs"
+
+echo "==> Bundling pinned Microsoft-signed shim for Secure Boot"
+TERMOS_SHIM_CONF="$SRC/rootfs/etc/termos/shim.conf" \
+    bash "$SRC/rootfs/usr/local/bin/termos-secureboot" --fetch-shim "$AIR/opt/termos/shim"
 cat > "$AIR/etc/motd" <<'MOTD'
 
   ==================  termOS live USB  ==================
