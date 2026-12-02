@@ -500,29 +500,40 @@ class Settings(Gtk.ApplicationWindow):
                   "Done safely offline from the termOS live USB without reinstalling")
 
         p.section("Secure Boot")
-        sb = core.secure_boot_status()
+        sb_raw = core.secure_boot_status()
+        sb_parts = sb_raw.split()
+        sb = sb_parts[0] if sb_parts else "unsupported"
+        sb_detail = sb_parts[1] if len(sb_parts) > 1 else ""
         sb_info = {
-            "active": ("Active", "good",
-                       "Signed Unified Kernel Image verified by this device's MOK via Microsoft-signed shim"),
-            "ready": ("Ready (off in firmware)", "sub",
-                      "MOK is enrolled and boot files are signed. Turn Secure Boot ON in firmware setup"),
-            "pending": ("Pending enrollment", "sub",
-                        "Restart to enroll the device key in the blue MOK screen (code: termos)"),
-            "needs-enroll": ("Not enrolled", "sub",
-                             "Boot files are signed, but the device key is not enrolled yet"),
-            "unconfigured": ("Not set up", "sub",
-                             "Upgrade this installation to signed UKI + shim + MOK without reinstalling"),
-            "unsupported": ("Not supported", "sub",
-                            "Requires 64-bit UEFI firmware"),
+            ("active", ""): ("Active", "good",
+                             "Signed Unified Kernel Image verified by this device's MOK via Microsoft-signed shim"),
+            ("ready", ""): ("Ready (off in firmware)", "sub",
+                            "MOK is enrolled and boot files are signed. Open Manage… to reboot into firmware setup and turn Secure Boot ON"),
+            ("pending", "sb-off"): ("Turn on in firmware", "sub",
+                                    "MOK is queued: open Manage… to reboot into firmware setup, turn Secure Boot ON, then enroll the key in the blue MOK screen (code: termos)"),
+            ("pending", "sb-on"): ("Pending enrollment", "sub",
+                                   "Restart and choose Enroll MOK -> Continue -> Yes (code: termos)"),
+            ("needs-enroll", "sb-off"): ("Not enrolled", "sub",
+                                         "Boot files are signed; open Manage… to queue MOK and turn Secure Boot ON in firmware"),
+            ("needs-enroll", "sb-on"): ("Not enrolled", "sub",
+                                        "Boot files are signed; open Manage… to queue MOK enrollment"),
+            ("unconfigured", ""): ("Not set up", "sub",
+                                   "Upgrade this installation to signed UKI + shim + MOK without reinstalling"),
+            ("unsupported", ""): ("Not supported", "sub",
+                                  "Requires 64-bit UEFI firmware"),
         }
-        sb_label, sb_cls, sb_desc = sb_info.get(sb, sb_info["unsupported"])
+        sb_label, sb_cls, sb_desc = (
+            sb_info.get((sb, sb_detail))
+            or sb_info.get((sb, ""))
+            or sb_info[("unsupported", "")]
+        )
         p.row("Status", ui.label(sb_label, sb_cls, "row-label"), sb_desc)
         if sb != "unsupported":
             btn_text = "Set up…" if sb == "unconfigured" else "Manage…"
             p.row("Secure Boot setup" if sb == "unconfigured" else "Manage Secure Boot",
                   ui.button(btn_text, lambda: core.spawn("foot", "-T", "Secure Boot", "-e", "termos-secureboot")),
                   "Migrate to shim + MOK + signed UKI" if sb == "unconfigured"
-                  else "Verify signatures, re-queue MOK enrollment, or reboot into firmware setup")
+                  else "Reboot into firmware setup, re-queue MOK enrollment, or verify signatures")
 
     # ---- Security keys ---------------------------------------------------
     def keys_page(self, p):

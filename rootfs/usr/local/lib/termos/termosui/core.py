@@ -307,10 +307,10 @@ def disk_encrypted():
 
 
 def secure_boot_status():
-    """One of: 'active', 'ready', 'pending', 'needs-enroll', 'unconfigured', 'unsupported'."""
+    """Returns full status string from termos-secureboot --status (e.g. 'active', 'pending sb-off')."""
     r = run("termos-secureboot", "--status", timeout=4)
-    parts = r.stdout.strip().split()
-    return parts[0] if parts else "unsupported"
+    line = r.stdout.strip()
+    return line if line else "unsupported"
 
 
 def hostname():

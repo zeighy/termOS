@@ -96,9 +96,17 @@ print_status() {
             echo "ready"
         fi
     elif mok_pending; then
-        echo "pending"
+        if secure_boot_on; then
+            echo "pending sb-on"
+        else
+            echo "pending sb-off"
+        fi
     else
-        echo "needs-enroll"
+        if secure_boot_on; then
+            echo "needs-enroll sb-on"
+        else
+            echo "needs-enroll sb-off"
+        fi
     fi
 }
 
@@ -279,6 +287,8 @@ enroll_mok() {
 
     mokutil --generate-hash="$pw" > "$hashf" || { warn "failed to hash MOK password"; return 1; }
     mokutil --import "$der" --hash-file "$hashf" || return 1
+    # Disable MokManager's 10-second auto-skip countdown so the enrollment screen waits for you
+    mokutil --timeout -1 >/dev/null 2>&1 || true
     say "MOK enrollment queued for the next start (one-time code: $pw)."
 }
 
@@ -396,6 +406,30 @@ default_uki="$UKI_PATH"
 EOF
 }
 
+print_enroll_steps() {
+    if ! secure_boot_on; then
+        cat <<EOF
+${c_bold}Next steps (once, ~1 minute):${c_off}
+  1. ${c_bold}Turn Secure Boot ON in UEFI/BIOS firmware setup first:${c_off}
+     reboot into firmware setup (below, or Volume Up + Power),
+     enable Secure Boot, then Save & Exit.
+  2. After saving, a blue ${c_bold}"Perform MOK management"${c_off} screen appears
+     (if you see "Press any key to perform MOK management", press any key).
+  3. Choose ${c_bold}Enroll MOK${c_off} -> ${c_bold}Continue${c_off} -> ${c_bold}Yes${c_off}.
+     Enter the one-time code: ${c_bold}$DEFAULT_MOK_PW${c_off}  (then choose ${c_bold}Reboot${c_off}).
+  4. termOS starts normally with Secure Boot active.
+EOF
+    else
+        cat <<EOF
+${c_bold}Next steps (once, ~30 seconds):${c_off}
+  1. Restart the device. A blue ${c_bold}"Perform MOK management"${c_off} screen appears
+     (if you see "Press any key to perform MOK management", press any key).
+  2. Choose ${c_bold}Enroll MOK${c_off} -> ${c_bold}Continue${c_off} -> ${c_bold}Yes${c_off}.
+     Enter the one-time code: ${c_bold}$DEFAULT_MOK_PW${c_off}  (then choose ${c_bold}Reboot${c_off}).
+EOF
+    fi
+}
+
 enable_secureboot() {
     [[ $EUID -eq 0 ]] || die "run as root"
     [ -d /sys/firmware/efi ] || die "not booted in UEFI mode"
@@ -465,19 +499,12 @@ You can enroll EFI/termos/MOK.cer from disk in MokManager, or retry here."
     fi
 
     echo
-    say "${c_bold}Secure Boot is ready on this device.${c_off}"
+    say "${c_bold}Secure Boot files are installed and signed.${c_off}"
     if ! mok_enrolled; then
-        cat <<EOF
-
-${c_bold}Next steps (takes ~30 seconds, once):${c_off}
-  1. Restart the device. A blue ${c_bold}"Perform MOK management"${c_off} screen appears.
-  2. Choose ${c_bold}Enroll MOK${c_off} -> ${c_bold}Continue${c_off} -> ${c_bold}Yes${c_off}.
-  3. Enter the one-time code: ${c_bold}$DEFAULT_MOK_PW${c_off}  (then choose ${c_bold}Reboot${c_off}).
-  4. If Secure Boot is still off in firmware, turn it on in BIOS/UEFI setup
-     (you can use option 3 in this menu after enrolling).
-EOF
+        echo
+        print_enroll_steps
     elif ! secure_boot_on; then
-        echo "Your device's MOK is already enrolled. Turn Secure Boot ON in firmware setup."
+        echo "Your device's MOK is already enrolled. Reboot into firmware setup and turn Secure Boot ON."
     fi
 
     # Warn LUKS2 + TPM2 users about upgrading TPM2 unlock to signed PCR 11
@@ -492,9 +519,19 @@ EOF
 ${c_ylw}${c_bold}Note for LUKS2 + TPM2 unlock:${c_off}
   Turning Secure Boot on changes PCR 7, so the first start with Secure Boot
   enabled will ask for your disk passphrase once. After signing in, open
-  ${c_bold}Settings > Lock screen > Manage...${c_off} and turn TPM2 unlock off and back on
+  ${c_bold}Settings > Lock screen > Manage...${c_off} and choose ${c_bold}Re-enroll TPM2 unlock${c_off}
   to bind it to Secure Boot + your signed UKI (PCR 7 + signed PCR 11).
 EOF
+        fi
+    fi
+
+    if [ -t 0 ] && ! secure_boot_on; then
+        echo
+        local yn
+        read -rp "Reboot into UEFI firmware setup now to turn Secure Boot ON? [Y/n] " yn
+        if [[ -z $yn || $yn =~ ^[Yy]$ ]]; then
+            systemctl reboot --firmware-setup \
+                || warn "Firmware did not accept reboot-to-setup; restart manually and open BIOS/UEFI."
         fi
     fi
 }
@@ -559,9 +596,15 @@ while :; do
             printf '%sSecure Boot: ACTIVE%s (MOK enrolled, UKI signed)\n\n' "$c_grn$c_bold" "$c_off" ;;
         ready)
             printf '%sSecure Boot: READY%s (MOK enrolled — turn Secure Boot ON in firmware)\n\n' "$c_ylw$c_bold" "$c_off" ;;
-        pending)
-            printf '%sSecure Boot: PENDING ENROLLMENT%s (restart to enroll MOK in blue screen)\n\n' "$c_ylw$c_bold" "$c_off" ;;
-        needs-enroll)
+        "pending sb-off")
+            printf '%sSecure Boot: TURN ON IN FIRMWARE%s (MOK queued — turn Secure Boot ON first)\n\n' "$c_ylw$c_bold" "$c_off"
+            print_enroll_steps
+            echo ;;
+        "pending sb-on"|pending)
+            printf '%sSecure Boot: PENDING ENROLLMENT%s (restart to enroll MOK in blue screen)\n\n' "$c_ylw$c_bold" "$c_off"
+            print_enroll_steps
+            echo ;;
+        needs-enroll*)
             printf '%sSecure Boot: KEYS NOT ENROLLED%s (UKI & shim installed; queue MOK below)\n\n' "$c_ylw$c_bold" "$c_off" ;;
         *)
             printf '%sSecure Boot: NOT SET UP%s\n\n' "$c_bold" "$c_off"
@@ -587,32 +630,32 @@ EOF
             q|Q) exit 0 ;;
         esac
     else
-        if [ "$st" != active ] && [ "$st" != ready ]; then
-            echo "  1) Queue MOK enrollment (one-time code: $DEFAULT_MOK_PW)"
-        fi
-        echo "  2) Verify Secure Boot signatures"
         if ! secure_boot_on; then
-            echo "  3) Reboot into firmware setup (to turn Secure Boot ON)"
+            echo "  1) Reboot into firmware setup (to turn Secure Boot ON)"
         fi
+        if [ "$st" != active ] && [ "$st" != ready ]; then
+            echo "  2) Re-queue MOK enrollment (one-time code: $DEFAULT_MOK_PW)"
+        fi
+        echo "  3) Verify Secure Boot signatures"
         echo "  4) Rebuild UKI and re-sign bootloader"
         echo "  q) Quit"
         echo
         read -rp "Choice: " ch
         case "$ch" in
             1)
-                if [ "$st" != active ] && [ "$st" != ready ]; then
-                    enroll_mok --der "$MOK_DER" --password "$DEFAULT_MOK_PW" || true
-                fi ;;
-            2)
-                verify_all || true ;;
-            3)
                 if ! secure_boot_on; then
-                    read -rp "Reboot into UEFI firmware setup now? [y/N] " yn
-                    if [[ $yn =~ ^[Yy]$ ]]; then
+                    read -rp "Reboot into UEFI firmware setup now? [Y/n] " yn
+                    if [[ -z $yn || $yn =~ ^[Yy]$ ]]; then
                         systemctl reboot --firmware-setup \
                             || warn "Firmware did not accept reboot-to-setup; restart manually and open BIOS/UEFI."
                     fi
                 fi ;;
+            2)
+                if [ "$st" != active ] && [ "$st" != ready ]; then
+                    enroll_mok --der "$MOK_DER" --password "$DEFAULT_MOK_PW" || true
+                fi ;;
+            3)
+                verify_all || true ;;
             4)
                 fetch_shim "$SHIM_DIR" && mkinitcpio -P && install_efi && verify_all || true ;;
             q|Q)

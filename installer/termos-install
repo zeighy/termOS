@@ -730,9 +730,10 @@ else
     register_boot_entry || BOOT_PROBLEM="the firmware did not accept termOS as its first boot entry."
     if (( USE_SHIM )); then
         if termos-secureboot --enroll-mok --der "$MNT/etc/termos/secureboot/mok.der" --password termos; then
-            MOK_NOTE="Secure Boot (first start only): a blue \"Perform MOK management\" screen will appear once.
-Choose: Enroll MOK -> Continue -> Yes, enter \"termos\", then Reboot.
-After that, Secure Boot works automatically (you can turn Secure Boot ON in firmware)."
+            MOK_NOTE="Secure Boot (first start, once):
+1. Remove the USB, enter firmware setup (e.g. Volume Up + Power), turn Secure Boot ON, and Save & Exit.
+2. On the blue \"Perform MOK management\" screen (press any key if a countdown appears):
+   Choose Enroll MOK -> Continue -> Yes, enter \"termos\", then Reboot."
         else
             MOK_NOTE="Could not queue Secure Boot key (MOK) enrollment automatically.
 After booting, open Settings > Lock screen > Secure Boot to finish setup."
