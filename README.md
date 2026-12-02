@@ -33,7 +33,7 @@ sudo pacman -Syu
 | Notifications     | `mako`                                       |
 | Extras            | `grim`/`slurp` screenshots, `blueman`, `tailscale` |
 | Network           | NetworkManager; Wi-Fi page in Settings (`nmtui` too) |
-| Boot              | systemd-boot, systemd initramfs, straight to the PIN screen |
+| Boot              | `shim` + MOK + `systemd-boot` + signed Unified Kernel Image (64-bit UEFI; Secure Boot ready), straight to the PIN screen |
 | Memory            | zram swap (compressed RAM)                   |
 
 The installed package list is [`packages.x86_64`](packages.x86_64). Add or remove
@@ -71,7 +71,8 @@ sudo dd if=out/termos-*.iso of=/dev/sdX bs=4M status=progress oflag=sync
 ## Installing
 
 1. In the tablet's firmware setup (Lenovo: power + Volume Up, or the Novo
-   button): **disable Secure Boot**, boot from USB.
+   button): **disable Secure Boot** to boot the live USB (you can turn Secure
+   Boot right back on after installing).
 2. Attach the keyboard cover. The USB opens the **termOS menu**:
    - *Turn the screen*: the first entry. Pick it until the text is upright
      (portrait tablet panels start turned clockwise; some need another turn).
@@ -88,8 +89,12 @@ sudo dd if=out/termos-*.iso of=/dev/sdX bs=4M status=progress oflag=sync
    chose). Nothing is changed until you
    confirm the summary; then **the selected disk is wiped completely.**
 4. Let it power off, then remove the USB (not before: the installer runs
-   from it) and switch on. It boots to the lock screen; the PIN opens the
-   desktop, and a short Welcome guide runs the first time.
+   from it) and switch on. On 64-bit UEFI devices, a blue *Perform MOK
+   management* screen appears once on the first start: pick **Enroll MOK ›
+   Continue › Yes**, enter `termos`, then **Reboot**. After that, it boots to
+   the lock screen (and you can re-enable Secure Boot in firmware setup
+   anytime); the PIN opens the desktop, and a short Welcome guide runs the
+   first time.
 
 ### If the installer stops before erasing
 
@@ -164,7 +169,8 @@ and (unless turned off in Settings › Lock screen) when the screen turns off.
 * Change the PIN in Settings › Lock screen.
 * **Lock screen** (`termos-lock`): PIN at every start and after sleep (`gtk-session-lock`), with QWERTY/QWERTZ/AZERTY and accented-character (`ÀÉÜ`) on-screen password keyboard layouts.
 * **Optional disk encryption (LUKS2)**: Choose whether to encrypt the disk during install (off by default), or encrypt an existing unencrypted install safely offline later from the live USB (*Encrypt an existing termOS install*). Enabling encryption adds a boot-time passphrase prompt before the lock screen, which needs a keyboard; forgetting the passphrase without a recovery key makes data unrecoverable.
-* **Optional TPM2 unlock**: on devices with a working TPM2 chip, the installer and the live-USB encryption offer to let the chip unlock the disk at boot (bound to PCR 7, the Secure Boot state), so the device starts straight to the PIN lock screen and the passphrase stays as a backup. The chip is tested first (sealing and unsealing a test secret), and after enrolling, termOS checks that the new TPM2 slot really opens the disk, removing it again if not. Without Secure Boot, TPM2 unlock protects storage taken out of the device, not a stolen device; the prompt says so. Turn it on or off later, and manage passphrases and recovery keys, in *Settings › Lock screen* or `termos-encrypt`.
+* **Optional TPM2 unlock**: on devices with a working TPM2 chip, the installer and the live-USB encryption offer to let the chip unlock the disk at boot (bound to PCR 7 and, on 64-bit UEFI UKI installs, a signed PCR 11 policy via `ukify`/`systemd-measure`), so the device starts straight to the PIN lock screen and the passphrase stays as a backup. Kernel updates automatically sign the new UKI's PCR 11 policy so TPM2 unlock keeps working across `pacman -Syu`. Turn it on or off later, and manage passphrases and recovery keys, in *Settings › Lock screen* or `termos-encrypt`.
+* **Secure Boot (64-bit UEFI)**: New 64-bit UEFI installs automatically set up a Microsoft-signed `shim` (dual-signed by UEFI CA 2011 & 2023, pinned from Fedora), a per-device Machine Owner Key (MOK), signed `systemd-boot`, and a signed Unified Kernel Image (UKI). No BIOS "Setup Mode" or key clearing is needed, and future `pacman -Syu` / `termos-update` runs re-sign automatically. **Upgrading an existing install:** run `termos-update`, then open *Settings › Lock screen › Secure Boot › Set up…* (or run `termos-secureboot` in a terminal) to migrate safely without reinstalling.
 
 How it works, for anyone changing it:
 
@@ -212,7 +218,7 @@ Open it from Quick Settings (⚙) or the apps tray.
 |-------------|---------------------|
 | Display     | brightness; **resolution and scale (automatic, or 100–300 %) for every connected screen**; **screen arrangement (drag on a map) and main screen, where new apps open**; auto-rotate, rotate, sensor-upside-down fix; **Night Light** warmth; open apps full-screen; home screen on/off |
 | Power       | power mode, battery health, automatic battery saver, dim / screen-off / sleep timers, power button |
-| Lock screen | change PIN, lock when the screen turns off, lock now, **disk encryption status & LUKS2 key/TPM2 management** |
+| Lock screen | change PIN, lock when the screen turns off, lock now, **disk encryption status & LUKS2 key/TPM2 management**, **Secure Boot setup & status** |
 | Security keys | key PIN, passkeys on the key, SSH keys on hardware, phone passkeys, smart cards |
 | Wi-Fi       | join, forget and switch networks |
 | Network     | IP address, SSH server, Bluetooth, Tailscale (including exit node and optional custom Headscale control server) |
@@ -427,7 +433,9 @@ Colours live in one file, `termosui/palette.py`. After changing it run
 
 ## Known limitations
 
-* UEFI only (no legacy BIOS boot). Secure Boot must be off.
+* UEFI only (no legacy BIOS boot). Secure Boot is supported on 64-bit UEFI
+  installs (the live USB still needs Secure Boot off while installing; 32-bit
+  UEFI installs remain unsigned).
 * Webcams on Intel Gemini Lake tablets (Tablet 10, Duet 3) are not
   supported by Linux.
 * Audio on some Gemini Lake tablets may need extra configuration after

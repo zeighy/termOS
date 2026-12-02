@@ -32,10 +32,14 @@ if [[ $ONLINE -eq 0 && ! -f $REPO/termos.db ]]; then
     echo "This USB has no packages on it, so termOS is installed from the internet."
 fi
 FW_BITS=$(cat /sys/firmware/efi/fw_platform_size 2>/dev/null || true)
+USE_SHIM=0
 LOADER='\EFI\systemd\systemd-bootx64.efi'
 if [[ $FW_BITS == 32 ]]; then
     LOADER='\EFI\systemd\systemd-bootia32.efi'
     say "Note: 32-bit UEFI firmware detected; systemd-boot will be installed in 32-bit mode."
+elif [[ $FW_BITS == 64 && -f $TERMOS/shim/shimx64.efi && -f $TERMOS/shim/mmx64.efi ]]; then
+    USE_SHIM=1
+    LOADER='\EFI\termos\shimx64.efi'
 fi
 
 clear
@@ -72,7 +76,8 @@ forget_old_entries() {
         for id in $(U=$uuid LC_ALL=C awk '
             /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
                 l = tolower($0)
-                if (index(l, "," tolower(ENVIRON["U"]) ",") && index(l, "\\efi\\systemd\\systemd-boot"))
+                if (index(l, "," tolower(ENVIRON["U"]) ",") &&
+                    (index(l, "\\efi\\systemd\\systemd-boot") || index(l, "\\efi\\termos\\shimx64.efi")))
                     print substr($0, 5, 4)
             }' <<<"$menu"); do
             efibootmgr --quiet --bootnum "$id" --delete-bootnum || true
@@ -487,15 +492,16 @@ if (( ENCRYPT )); then
     say "Setting up LUKS2 disk encryption"
     printf '%s' "$LUKS_PASS" | cryptsetup luksFormat --type luks2 --pbkdf argon2id --batch-mode --key-file=- "$ROOT"
     printf '%s' "$LUKS_PASS" | cryptsetup open --key-file=- "$ROOT" cryptroot
-    if (( TPM_UNLOCK )); then
-        # tests the chip, enrolls it, then checks the new slot really opens the disk
+    if (( TPM_UNLOCK && ! USE_SHIM )); then
+        # 32-bit / non-UKI fallback: enroll bare PCR 7 now and test it
         if ! printf '%s' "$LUKS_PASS" | termos-encrypt --enroll-tpm2 "$ROOT"; then
             TPM_UNLOCK=0
             TPM_PROBLEM="TPM2 unlock could not be set up, so every boot asks for the disk passphrase.
 You can try again in Settings > Lock screen > Disk encryption."
         fi
     fi
-    unset LUKS_PASS
+    # On shim+UKI installs, LUKS_PASS is kept briefly until the PCR 11 policy key is generated below
+    (( USE_SHIM && TPM_UNLOCK )) || unset LUKS_PASS
     ROOT_DEV=/dev/mapper/cryptroot
     LUKS_UUID=$(blkid -c /dev/null -s UUID -o value "$ROOT")
 fi
@@ -594,31 +600,30 @@ HOOKS=(systemd autodetect microcode modconf kms plymouth keyboard sd-vconsole bl
 COMPRESSION="zstd"
 EOF
 fi
-sed -i "s/^PRESETS=.*/PRESETS=('default')/" "$MNT/etc/mkinitcpio.d/linux.preset"
-rm -f "$MNT/boot/initramfs-linux-fallback.img"
-
 root_uuid=$(blkid -c /dev/null -s UUID -o value "$ROOT_DEV")
 
-arch-chroot "$MNT" /bin/bash -e <<EOF
-locale-gen >/dev/null
-useradd -m -G wheel,video,input,audio -s /bin/bash "$USERNAME"
-passwd -l root >/dev/null
-mkinitcpio -P
-bootctl install --esp-path=/boot --variables=no
-/usr/local/bin/termos-system-setup --user "$USERNAME"
-EOF
-printf '%s:%s\n' "$USERNAME" "$PW1" | arch-chroot "$MNT" chpasswd
-unset PW1 PW2
-printf '%s\n' "$PIN1" | env -u SUDO_UID arch-chroot "$MNT" /usr/local/bin/termos-pin init "$USERNAME" >/dev/null \
-    || die "could not save the PIN"
-unset PIN1
+if (( USE_SHIM )); then
+    # Bundle verified Microsoft-signed shim binaries onto the installed system (offline-safe)
+    install -d -m 755 "$MNT/usr/local/share/termos/shim"
+    cp -f "$TERMOS/shim/shimx64.efi" "$TERMOS/shim/mmx64.efi" "$TERMOS/shim/version" \
+        "$MNT/usr/local/share/termos/shim/"
+    chmod 644 "$MNT/usr/local/share/termos/shim/"*
 
-cat > "$MNT/boot/loader/loader.conf" <<'EOF'
-default termos.conf
-timeout 0
-console-mode keep
-editor no
-EOF
+    # Generate per-device MOK + TPM2 PCR 11 policy keys and /etc/kernel/uki.conf
+    arch-chroot "$MNT" /usr/local/bin/termos-secureboot --init-keys "$HOST"
+
+    # Enroll TPM2 now that tpm2-pcr-public.pem exists (binds to PCR 7 + signed PCR 11)
+    if (( ENCRYPT && TPM_UNLOCK )); then
+        if ! printf '%s' "$LUKS_PASS" | termos-encrypt --enroll-tpm2 \
+                --pcr-pubkey "$MNT/etc/termos/secureboot/tpm2-pcr-public.pem" "$ROOT"; then
+            TPM_UNLOCK=0
+            TPM_PROBLEM="TPM2 unlock could not be set up, so every boot asks for the disk passphrase.
+You can try again in Settings > Lock screen > Disk encryption."
+        fi
+    fi
+    unset LUKS_PASS
+fi
+
 if (( ENCRYPT )); then
     luks_opts=discard
     (( TPM_UNLOCK )) && luks_opts=tpm2-device=auto,discard   # falls back to the passphrase
@@ -626,20 +631,83 @@ if (( ENCRYPT )); then
 else
     root_opts="root=UUID=$root_uuid"
 fi
-cat > "$MNT/boot/loader/entries/termos.conf" <<EOF
+cmdline="$root_opts rw quiet splash loglevel=3 rd.udev.log_level=3 systemd.show_status=auto nowatchdog"
+
+if (( USE_SHIM )); then
+    install -d -m 755 "$MNT/etc/kernel" "$MNT/boot/EFI/Linux"
+    printf '%s\n' "$cmdline" > "$MNT/etc/kernel/cmdline"
+    cat > "$MNT/etc/mkinitcpio.d/linux.preset" <<'EOF'
+# mkinitcpio preset file for the 'linux' package (managed by termOS Secure Boot)
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default')
+default_uki="/boot/EFI/Linux/termos-linux.efi"
+EOF
+    rm -f "$MNT/boot/initramfs-linux.img" "$MNT/boot/initramfs-linux-fallback.img"
+
+    arch-chroot "$MNT" /bin/bash -e <<EOF
+locale-gen >/dev/null
+useradd -m -G wheel,video,input,audio -s /bin/bash "$USERNAME"
+passwd -l root >/dev/null
+mkinitcpio -P
+/usr/local/bin/termos-secureboot --install-efi
+/usr/local/bin/termos-system-setup --user "$USERNAME"
+EOF
+    cat > "$MNT/boot/loader/loader.conf" <<'EOF'
+default termos-linux.efi
+timeout 0
+console-mode keep
+editor no
+EOF
+else
+    sed -i "s/^PRESETS=.*/PRESETS=('default')/" "$MNT/etc/mkinitcpio.d/linux.preset"
+    rm -f "$MNT/boot/initramfs-linux-fallback.img"
+
+    arch-chroot "$MNT" /bin/bash -e <<EOF
+locale-gen >/dev/null
+useradd -m -G wheel,video,input,audio -s /bin/bash "$USERNAME"
+passwd -l root >/dev/null
+mkinitcpio -P
+bootctl install --esp-path=/boot --variables=no
+/usr/local/bin/termos-system-setup --user "$USERNAME"
+EOF
+    cat > "$MNT/boot/loader/loader.conf" <<'EOF'
+default termos.conf
+timeout 0
+console-mode keep
+editor no
+EOF
+    cat > "$MNT/boot/loader/entries/termos.conf" <<EOF
 title   termOS
 linux   /vmlinuz-linux
 initrd  /initramfs-linux.img
-options $root_opts rw quiet splash loglevel=3 rd.udev.log_level=3 systemd.show_status=auto nowatchdog
+options $cmdline
 EOF
+fi
+
+printf '%s:%s\n' "$USERNAME" "$PW1" | arch-chroot "$MNT" chpasswd
+unset PW1 PW2
+printf '%s\n' "$PIN1" | env -u SUDO_UID arch-chroot "$MNT" /usr/local/bin/termos-pin init "$USERNAME" >/dev/null \
+    || die "could not save the PIN"
+unset PIN1
 
 BOOT_PROBLEM=""
+MOK_NOTE=""
 if ! firmware_vars_safe; then
     BOOT_PROBLEM="termOS was not registered with the firmware: Linux can't safely write
 to 32-bit UEFI on a machine with memory above 4 GB."
 else
     say "Registering termOS with the firmware"
     register_boot_entry || BOOT_PROBLEM="the firmware did not accept termOS as its first boot entry."
+    if (( USE_SHIM )); then
+        if termos-secureboot --enroll-mok --der "$MNT/etc/termos/secureboot/mok.der" --password termos; then
+            MOK_NOTE="Secure Boot (first start only): a blue \"Perform MOK management\" screen will appear once.
+Choose: Enroll MOK -> Continue -> Yes, enter \"termos\", then Reboot.
+After that, Secure Boot works automatically (you can turn Secure Boot ON in firmware)."
+        else
+            MOK_NOTE="Could not queue Secure Boot key (MOK) enrollment automatically.
+After booting, open Settings > Lock screen > Secure Boot to finish setup."
+        fi
+    fi
 fi
 
 # keep the installed system small: drop the copied package cache
@@ -660,19 +728,23 @@ put the internal disk first in the firmware's boot order.
 EOF
 fi
 [[ -n $TPM_PROBLEM ]] && printf '%sNOTE:%s %s\n' "$c_bold" "$c_off" "$TPM_PROBLEM"
+[[ -n $MOK_NOTE ]] && printf '\n%s%s%s\n' "$c_bold" "$MOK_NOTE" "$c_off"
 # the live system runs from the stick: pulling it out while Linux still runs crashes it
 done_text="Leave the USB stick in until the tablet is off. Then remove it and switch the tablet on.
 (Hold Space while it starts to see the boot menu.)"
 if (( TUI )); then
     sleep 3
-    wt --title "termOS is installed" --yes-button "Power off" --no-button "Stay here" \
+    size
+    wt --scrolltext --title "termOS is installed" --yes-button "Power off" --no-button "Stay here" \
         --yesno "termOS is installed on $DISK as '$HOST'.${BOOT_PROBLEM:+
 
 WARNING: $BOOT_PROBLEM}${TPM_PROBLEM:+
 
-NOTE: $TPM_PROBLEM}
+NOTE: $TPM_PROBLEM}${MOK_NOTE:+
 
-$done_text" 16 "$W" && systemctl poweroff
+$MOK_NOTE}
+
+$done_text" "$H" "$W" && systemctl poweroff
     exit 0
 fi
 echo "$done_text"

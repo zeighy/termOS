@@ -306,5 +306,12 @@ def disk_encrypted():
     return False, parts[1] if len(parts) > 1 else ""
 
 
+def secure_boot_status():
+    """One of: 'active', 'ready', 'pending', 'needs-enroll', 'unconfigured', 'unsupported'."""
+    r = run("termos-secureboot", "--status", timeout=4)
+    parts = r.stdout.strip().split()
+    return parts[0] if parts else "unsupported"
+
+
 def hostname():
     return slurp("/proc/sys/kernel/hostname", "termOS")

@@ -1,0 +1,622 @@
+#!/bin/bash
+# termOS Secure Boot management (Microsoft-signed shim + per-device MOK + UKI).
+#
+#   termos-secureboot                    interactive status, upgrade, and management menu
+#   termos-secureboot --status           print one-line status (works without root)
+#   termos-secureboot enable             upgrade an existing 64-bit UEFI install to shim + MOK + UKI
+#   termos-secureboot --fetch-shim [DIR] download/verify pinned Fedora shimx64.efi & mmx64.efi
+#   termos-secureboot --init-keys [HOST] generate per-device MOK + PCR 11 keys & /etc/kernel/uki.conf
+#   termos-secureboot --install-efi      install shim, MokManager, and MOK-signed systemd-boot to /boot
+#   termos-secureboot --enroll-mok       stage MOK enrollment with mokutil (--der PATH --password PW)
+#   termos-secureboot --sync             pacman hook: re-sign systemd-boot after systemd upgrades
+#   termos-secureboot --sync-shim        refresh shimx64.efi & mmx64.efi if shim.conf bumped version
+#   termos-secureboot --verify           verify shim checksums, bootloader/UKI signatures, and .pcrsig
+set -euo pipefail
+
+SHIM_CONF=${TERMOS_SHIM_CONF:-/etc/termos/shim.conf}
+[ -r "$SHIM_CONF" ] || SHIM_CONF=/opt/termos/rootfs/etc/termos/shim.conf
+KEY_DIR=/etc/termos/secureboot
+MOK_KEY="$KEY_DIR/mok.key"
+MOK_CRT="$KEY_DIR/mok.crt"
+MOK_DER="$KEY_DIR/mok.der"
+PCR_PRIV="$KEY_DIR/tpm2-pcr-private.pem"
+PCR_PUB="$KEY_DIR/tpm2-pcr-public.pem"
+SHIM_DIR=/usr/local/share/termos/shim
+ESP=/boot
+UKI_PATH="$ESP/EFI/Linux/termos-linux.efi"
+SD_BOOT_SRC=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
+SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e7da2bd1e7de
+DEFAULT_MOK_PW=termos
+
+c_bold=$'\e[1m'; c_red=$'\e[31m'; c_grn=$'\e[32m'; c_ylw=$'\e[33m'; c_off=$'\e[0m'
+say()  { printf '%s==>%s %s\n' "$c_grn$c_bold" "$c_off" "$*"; }
+warn() { printf '%sWARNING:%s %s\n' "$c_ylw$c_bold" "$c_off" "$*" >&2; }
+die()  { printf '%sERROR:%s %s\n' "$c_red$c_bold" "$c_off" "$*" >&2; exit 1; }
+
+# ---- state helpers ----------------------------------------------------------
+fw_bits() { cat /sys/firmware/efi/fw_platform_size 2>/dev/null || true; }
+secure_boot_on() { [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' ')" = 1 ]; }
+
+shim_configured() {
+    [ -f "$MOK_CRT" ] && [ -f "$MOK_DER" ] && [ -f /etc/kernel/uki.conf ]
+}
+
+load_shim_conf() {
+    [ -r "$SHIM_CONF" ] || die "missing $SHIM_CONF"
+    # shellcheck source=/dev/null
+    . "$SHIM_CONF"
+    [[ -n ${SHIM_VERSION:-} && -n ${SHIM_RPM_URL:-} && -n ${SHIM_RPM_SHA256:-} \
+       && -n ${SHIMX64_SHA256:-} && -n ${MMX64_SHA256:-} ]] \
+        || die "incomplete $SHIM_CONF"
+}
+
+sha256_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+
+shim_files_valid() {
+    local dir=$1
+    load_shim_conf
+    [ -f "$dir/shimx64.efi" ] && [ -f "$dir/mmx64.efi" ] || return 1
+    [ "$(sha256_of "$dir/shimx64.efi")" = "$SHIMX64_SHA256" ] || return 1
+    [ "$(sha256_of "$dir/mmx64.efi")" = "$MMX64_SHA256" ] || return 1
+    return 0
+}
+
+mok_enrolled() {
+    local der=${1:-$MOK_DER} out
+    [ -r "$der" ] && command -v mokutil >/dev/null || return 1
+    out=$(mokutil --test-key "$der" 2>&1 || true)
+    grep -qi 'is already enrolled' <<<"$out"
+}
+
+mok_pending() {
+    local crt=${1:-$MOK_CRT} fp
+    [ -r "$crt" ] && command -v mokutil >/dev/null && command -v openssl >/dev/null || return 1
+    fp=$(openssl x509 -in "$crt" -noout -fingerprint -sha1 2>/dev/null | cut -d= -f2)
+    [ -n "$fp" ] || return 1
+    mokutil --list-new 2>/dev/null | grep -qiF "$fp"
+}
+
+print_status() {
+    if [ ! -d /sys/firmware/efi ] || [ "$(fw_bits)" != 64 ]; then
+        echo "unsupported"
+        return 0
+    fi
+    if ! shim_configured; then
+        if secure_boot_on; then
+            echo "unconfigured sb-on"
+        else
+            echo "unconfigured sb-off"
+        fi
+        return 0
+    fi
+    if mok_enrolled; then
+        if secure_boot_on; then
+            echo "active"
+        else
+            echo "ready"
+        fi
+    elif mok_pending; then
+        echo "pending"
+    else
+        echo "needs-enroll"
+    fi
+}
+
+# ---- shim download & verification ------------------------------------------
+fetch_shim() {
+    local dest=${1:-$SHIM_DIR}
+    load_shim_conf
+    if shim_files_valid "$dest"; then
+        printf '%s\n' "$SHIM_VERSION" > "$dest/version" 2>/dev/null || true
+        return 0
+    fi
+
+    # Offline ISO bundle cache
+    if [ "$dest" != /opt/termos/shim ] && shim_files_valid /opt/termos/shim; then
+        install -d -m 755 "$dest"
+        install -m 644 /opt/termos/shim/shimx64.efi "$dest/shimx64.efi"
+        install -m 644 /opt/termos/shim/mmx64.efi "$dest/mmx64.efi"
+        printf '%s\n' "$SHIM_VERSION" > "$dest/version"
+        shim_files_valid "$dest" || die "copied shim binaries failed checksum verification"
+        return 0
+    fi
+
+    command -v curl >/dev/null || die "curl is required to download shim"
+    command -v bsdtar >/dev/null || die "bsdtar is required to extract shim"
+
+    local tmp shim_bin mm_bin got
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+
+    say "Downloading Microsoft-signed shim ($SHIM_VERSION)"
+    curl -fsSL --connect-timeout 20 --max-time 120 "$SHIM_RPM_URL" -o "$tmp/shim.rpm" \
+        || die "could not download shim RPM from $SHIM_RPM_URL"
+    got=$(sha256_of "$tmp/shim.rpm")
+    [ "$got" = "$SHIM_RPM_SHA256" ] \
+        || die "shim RPM checksum mismatch (got $got, expected $SHIM_RPM_SHA256)"
+
+    mkdir -p "$tmp/ex"
+    bsdtar -xf "$tmp/shim.rpm" -C "$tmp/ex" || die "could not extract shim RPM"
+
+    shim_bin=$(find "$tmp/ex" -type f -name 'shimx64.efi' | head -n1)
+    mm_bin=$(find "$tmp/ex" -type f -name 'mmx64.efi' | head -n1)
+    [ -f "${shim_bin:-}" ] && [ -f "${mm_bin:-}" ] || die "shimx64.efi or mmx64.efi missing from RPM"
+
+    [ "$(sha256_of "$shim_bin")" = "$SHIMX64_SHA256" ] || die "shimx64.efi checksum mismatch"
+    [ "$(sha256_of "$mm_bin")" = "$MMX64_SHA256" ] || die "mmx64.efi checksum mismatch"
+
+    install -d -m 755 "$dest"
+    install -m 644 "$shim_bin" "$dest/shimx64.efi"
+    install -m 644 "$mm_bin" "$dest/mmx64.efi"
+    printf '%s\n' "$SHIM_VERSION" > "$dest/version"
+}
+
+# ---- per-device MOK & TPM2 PCR 11 keys + uki.conf ---------------------------
+init_keys() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    command -v openssl >/dev/null || die "openssl is not installed"
+    command -v ukify >/dev/null || die "systemd-ukify is not installed"
+
+    local host=${1:-}
+    if [ -z "$host" ]; then
+        host=$(cat /etc/hostname 2>/dev/null || hostname 2>/dev/null || echo termOS)
+    fi
+    # sanitize CN
+    host=$(printf '%s' "$host" | tr -cd 'A-Za-z0-9._-')
+    [ -n "$host" ] || host=termOS
+
+    install -d -m 755 "$KEY_DIR"
+    umask 077
+
+    if [ ! -f "$MOK_KEY" ] || [ ! -f "$MOK_CRT" ]; then
+        say "Generating per-device Secure Boot MOK keypair"
+        openssl req -new -x509 -newkey rsa:2048 -nodes -days 36500 -sha256 \
+            -subj "/CN=termOS Secure Boot ($host)/" \
+            -keyout "$MOK_KEY" -out "$MOK_CRT" >/dev/null 2>&1 \
+            || die "failed to generate MOK keypair"
+    fi
+    if [ ! -f "$MOK_DER" ]; then
+        openssl x509 -in "$MOK_CRT" -outform DER -out "$MOK_DER" \
+            || die "failed to convert MOK certificate to DER"
+    fi
+
+    if [ ! -f "$PCR_PRIV" ] || [ ! -f "$PCR_PUB" ]; then
+        say "Generating per-device TPM2 PCR 11 policy keypair"
+        rm -f "$PCR_PRIV" "$PCR_PUB"
+        ukify genkey \
+            --pcr-private-key="$PCR_PRIV" \
+            --pcr-public-key="$PCR_PUB" >/dev/null \
+            || die "failed to generate TPM2 PCR policy keypair"
+    fi
+
+    chmod 600 "$MOK_KEY" "$PCR_PRIV"
+    chmod 644 "$MOK_CRT" "$MOK_DER" "$PCR_PUB"
+    umask 022
+
+    install -d -m 755 /etc/kernel
+    cat > /etc/kernel/uki.conf <<EOF
+# Managed by termOS Secure Boot (termos-secureboot).
+# mkinitcpio automatically passes this to ukify when building the UKI.
+[UKI]
+SecureBootSigningTool=sbsign
+SecureBootPrivateKey=$MOK_KEY
+SecureBootCertificate=$MOK_CRT
+PCRBanks=sha256
+
+[PCRSignature:initrd]
+Phases=enter-initrd
+PCRPrivateKey=$PCR_PRIV
+PCRPublicKey=$PCR_PUB
+EOF
+    chmod 644 /etc/kernel/uki.conf
+}
+
+# ---- install shim + MokManager + signed systemd-boot to ESP -----------------
+install_efi() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    command -v sbsign >/dev/null || die "sbsigntools is not installed"
+    command -v sbverify >/dev/null || die "sbsigntools is not installed"
+    [ -f "$MOK_KEY" ] && [ -f "$MOK_CRT" ] && [ -f "$MOK_DER" ] || die "MOK keys missing; run --init-keys first"
+    [ -f "$SD_BOOT_SRC" ] || die "missing $SD_BOOT_SRC"
+    shim_files_valid "$SHIM_DIR" || die "verified shim binaries missing in $SHIM_DIR; run --fetch-shim first"
+
+    local tmp
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' RETURN
+
+    sbsign --key "$MOK_KEY" --cert "$MOK_CRT" --output "$tmp/grubx64.efi" "$SD_BOOT_SRC" >/dev/null \
+        || die "failed to sign systemd-bootx64.efi"
+    sbverify --cert "$MOK_CRT" "$tmp/grubx64.efi" >/dev/null 2>&1 \
+        || die "signature check failed for signed systemd-boot"
+
+    install -d "$ESP/EFI/termos" "$ESP/EFI/BOOT" "$ESP/EFI/Linux" "$ESP/loader"
+
+    # Primary shim chainload directory (\EFI\termos\shimx64.efi -> grubx64.efi = signed systemd-boot)
+    cp -f "$SHIM_DIR/shimx64.efi" "$ESP/EFI/termos/shimx64.efi"
+    cp -f "$SHIM_DIR/mmx64.efi"   "$ESP/EFI/termos/mmx64.efi"
+    cp -f "$tmp/grubx64.efi"      "$ESP/EFI/termos/grubx64.efi"
+    cp -f "$MOK_DER"              "$ESP/EFI/termos/MOK.cer"
+    printf '%s\n' "$SHIM_VERSION" > "$ESP/EFI/termos/.shim-version"
+
+    # Standard UEFI fallback boot path (\EFI\BOOT\BOOTX64.EFI -> grubx64.efi)
+    # Remove any fbx64.efi so shim falls straight through to grubx64.efi.
+    rm -f "$ESP/EFI/BOOT/fbx64.efi" "$ESP/EFI/BOOT/FBX64.EFI"
+    cp -f "$SHIM_DIR/shimx64.efi" "$ESP/EFI/BOOT/BOOTX64.EFI"
+    cp -f "$SHIM_DIR/mmx64.efi"   "$ESP/EFI/BOOT/mmx64.efi"
+    cp -f "$tmp/grubx64.efi"      "$ESP/EFI/BOOT/grubx64.efi"
+
+    if [ -f "$UKI_PATH" ]; then
+        sbverify --cert "$MOK_CRT" "$UKI_PATH" >/dev/null 2>&1 \
+            || warn "$UKI_PATH is not signed with $MOK_CRT (run mkinitcpio -P)"
+    fi
+}
+
+# ---- stage MOK enrollment ---------------------------------------------------
+enroll_mok() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    command -v mokutil >/dev/null || die "mokutil is not installed"
+
+    local der=$MOK_DER pw=$DEFAULT_MOK_PW
+    while (( $# )); do
+        case "$1" in
+            --der)      der=${2:-}; shift 2 ;;
+            --password) pw=${2:-}; shift 2 ;;
+            *) die "unknown option to --enroll-mok: $1" ;;
+        esac
+    done
+    [ -r "$der" ] || die "MOK certificate not found: $der"
+    [ -n "$pw" ] || die "MOK enrollment password cannot be empty"
+
+    if mok_enrolled "$der"; then
+        say "This device's Secure Boot key (MOK) is already enrolled."
+        return 0
+    fi
+
+    local hashf
+    hashf=$(mktemp /run/termos-mokhash.XXXXXX)
+    chmod 600 "$hashf"
+    trap 'rm -f "$hashf"' RETURN
+
+    mokutil --generate-hash="$pw" > "$hashf" || { warn "failed to hash MOK password"; return 1; }
+    mokutil --import "$der" --hash-file "$hashf" || return 1
+    say "MOK enrollment queued for the next start (one-time code: $pw)."
+}
+
+# ---- UEFI boot entry update for shim ----------------------------------------
+register_shim_boot_entry() {
+    command -v efibootmgr >/dev/null || return 1
+    local src disk partno uuid menu id first entry
+    src=$(findmnt -no SOURCE "$ESP" 2>/dev/null || true)
+    [ -b "$src" ] || return 1
+    disk="/dev/$(lsblk -no PKNAME "$src" 2>/dev/null | head -n1)"
+    partno=$(cat "/sys/class/block/$(basename "$src")/partition" 2>/dev/null || true)
+    uuid=$(blkid -c /dev/null -s PARTUUID -o value "$src" 2>/dev/null || true)
+    [[ -b $disk && $partno =~ ^[0-9]+$ && -n $uuid ]] || return 1
+
+    # Clean up prior termOS/systemd-boot entries pointing to this same ESP
+    menu=$(LC_ALL=C efibootmgr 2>/dev/null || true)
+    for id in $(U=$uuid LC_ALL=C awk '
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
+            l = tolower($0)
+            if (index(l, "," tolower(ENVIRON["U"]) ",") &&
+                (index(l, "\\efi\\systemd\\systemd-boot") || index(l, "\\efi\\termos\\shimx64.efi")))
+                print substr($0, 5, 4)
+        }' <<<"$menu"); do
+        efibootmgr --quiet --bootnum "$id" --delete-bootnum || true
+    done
+
+    efibootmgr --quiet --create --disk "$disk" --part "$partno" \
+        --label termOS --loader '\EFI\termos\shimx64.efi' || return 1
+    menu=$(LC_ALL=C efibootmgr 2>/dev/null || true)
+    first=$(LC_ALL=C sed -n 's/^BootOrder: \([0-9A-Fa-f]*\).*/\1/p' <<<"$menu")
+    [ -n "$first" ] || return 1
+    entry=$(LC_ALL=C grep -a "^Boot$first\*" <<<"$menu") || return 1
+    [[ ${entry,,} == *",${uuid,,},"* && ${entry,,} == *'\efi\termos\shimx64.efi'* ]]
+}
+
+# ---- pacman hook & updater sync ---------------------------------------------
+sync_bootloader() {
+    [ "$(fw_bits)" = 64 ] || return 0
+    [ -f "$MOK_KEY" ] && [ -f "$MOK_CRT" ] && [ -f "$MOK_DER" ] || return 0
+    mountpoint -q "$ESP" 2>/dev/null || return 0
+    shim_files_valid "$SHIM_DIR" || return 0
+    install_efi
+}
+
+sync_shim() {
+    [ "$(fw_bits)" = 64 ] || return 0
+    [ -f "$MOK_KEY" ] && [ -f "$MOK_CRT" ] && [ -f "$MOK_DER" ] || return 0
+    mountpoint -q "$ESP" 2>/dev/null || return 0
+    load_shim_conf
+    local esp_ver=""
+    [ -r "$ESP/EFI/termos/.shim-version" ] && esp_ver=$(cat "$ESP/EFI/termos/.shim-version" 2>/dev/null || true)
+    if shim_files_valid "$SHIM_DIR" && [ "$esp_ver" = "$SHIM_VERSION" ]; then
+        return 0
+    fi
+    fetch_shim "$SHIM_DIR"
+    install_efi
+}
+
+# ---- verification -----------------------------------------------------------
+verify_all() {
+    local ok=0
+    load_shim_conf
+    echo "Checking Secure Boot files:"
+    for pair in \
+        "$ESP/EFI/termos/shimx64.efi:$SHIMX64_SHA256" \
+        "$ESP/EFI/termos/mmx64.efi:$MMX64_SHA256" \
+        "$ESP/EFI/BOOT/BOOTX64.EFI:$SHIMX64_SHA256" \
+        "$ESP/EFI/BOOT/mmx64.efi:$MMX64_SHA256"; do
+        local f=${pair%%:*} want=${pair##*:}
+        if [ -f "$f" ] && [ "$(sha256_of "$f")" = "$want" ]; then
+            printf '  [OK] %s (Microsoft/Fedora signed %s)\n' "$f" "$SHIM_VERSION"
+        else
+            printf '  [FAIL] %s\n' "$f"
+            ok=1
+        fi
+    done
+
+    for f in "$ESP/EFI/termos/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi" "$UKI_PATH"; do
+        if [ -f "$f" ] && sbverify --cert "$MOK_CRT" "$f" >/dev/null 2>&1; then
+            printf '  [OK] %s (signed by device MOK)\n' "$f"
+        else
+            printf '  [FAIL] %s (signature invalid or missing)\n' "$f"
+            ok=1
+        fi
+    done
+
+    if [ -f "$UKI_PATH" ] && ukify inspect "$UKI_PATH" 2>/dev/null | grep -q '^\.pcrsig:'; then
+        printf '  [OK] %s (contains TPM2 PCR 11 signature)\n' "$UKI_PATH"
+    else
+        printf '  [WARN] %s (no .pcrsig section found)\n' "$UKI_PATH"
+    fi
+    return "$ok"
+}
+
+# ---- upgrade existing install to shim + MOK + UKI ---------------------------
+extract_legacy_cmdline() {
+    local entry="$ESP/loader/entries/termos.conf" line=""
+    if [ -f "$entry" ]; then
+        line=$(awk '/^[[:space:]]*options[[:space:]]+/ { sub(/^[[:space:]]*options[[:space:]]+/, ""); print; exit }' "$entry")
+    fi
+    if [ -z "$line" ] && [ -r /proc/cmdline ]; then
+        # Fallback: clean /proc/cmdline by stripping loader-added tokens
+        line=$(tr ' ' '\n' < /proc/cmdline | grep -Ev '^(BOOT_IMAGE=|initrd=)' | xargs)
+    fi
+    [ -n "$line" ] || die "could not determine kernel command line"
+    printf '%s\n' "$line"
+}
+
+write_uki_preset() {
+    cat > /etc/mkinitcpio.d/linux.preset <<EOF
+# mkinitcpio preset file for the 'linux' package (managed by termOS Secure Boot)
+ALL_kver="/boot/vmlinuz-linux"
+PRESETS=('default')
+default_uki="$UKI_PATH"
+EOF
+}
+
+enable_secureboot() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    [ -d /sys/firmware/efi ] || die "not booted in UEFI mode"
+    [ "$(fw_bits)" = 64 ] || die "Secure Boot setup requires 64-bit UEFI (detected: $(fw_bits || echo unknown)-bit)"
+    mountpoint -q "$ESP" 2>/dev/null || die "$ESP is not mounted"
+
+    for bin in ukify sbsign sbverify mokutil openssl mkinitcpio; do
+        command -v "$bin" >/dev/null || die "$bin is missing; run termos-update first"
+    done
+
+    fetch_shim "$SHIM_DIR"
+    init_keys
+
+    local backup
+    backup=$(mktemp -d)
+    trap 'rm -rf "$backup"' RETURN
+
+    if [ ! -s /etc/kernel/cmdline ]; then
+        say "Saving kernel command line to /etc/kernel/cmdline"
+        extract_legacy_cmdline > /etc/kernel/cmdline
+        chmod 644 /etc/kernel/cmdline
+    fi
+
+    [ -f /etc/mkinitcpio.d/linux.preset ] && cp -a /etc/mkinitcpio.d/linux.preset "$backup/linux.preset"
+    write_uki_preset
+    install -d "$ESP/EFI/Linux"
+
+    say "Building and signing Unified Kernel Image ($UKI_PATH)"
+    if ! mkinitcpio -P || ! sbverify --cert "$MOK_CRT" "$UKI_PATH" >/dev/null 2>&1; then
+        warn "UKI build or signature check failed; restoring previous boot configuration."
+        [ -f "$backup/linux.preset" ] && cp -a "$backup/linux.preset" /etc/mkinitcpio.d/linux.preset
+        rm -f "$UKI_PATH"
+        die "Secure Boot setup aborted cleanly; your previous boot setup is unchanged."
+    fi
+
+    say "Installing Microsoft-signed shim and signed systemd-boot"
+    install_efi
+
+    cat > "$ESP/loader/loader.conf" <<'EOF'
+default termos-linux.efi
+timeout 0
+console-mode keep
+editor no
+EOF
+
+    # shim + pacman hook manage grubx64.efi; stop systemd-boot-update from touching ESP
+    systemctl disable systemd-boot-update.service >/dev/null 2>&1 || true
+
+    local boot_warn=""
+    say "Registering termOS (shim) with the firmware"
+    if ! register_shim_boot_entry; then
+        boot_warn="The firmware did not accept the new boot entry; fallback EFI/BOOT/BOOTX64.EFI is in place."
+        warn "$boot_warn"
+    fi
+
+    # Clean up superseded unsigned legacy artifacts now that shim + UKI are verified
+    rm -f "$ESP/loader/entries/termos.conf" \
+          "$ESP/initramfs-linux.img" "$ESP/initramfs-linux-fallback.img" \
+          "$ESP/EFI/systemd/systemd-bootx64.efi"
+    rmdir "$ESP/EFI/systemd" 2>/dev/null || true
+
+    local mok_warn=""
+    if ! enroll_mok --der "$MOK_DER" --password "$DEFAULT_MOK_PW"; then
+        mok_warn="Could not queue MOK enrollment automatically via mokutil.
+You can enroll EFI/termos/MOK.cer from disk in MokManager, or retry here."
+        warn "$mok_warn"
+    fi
+
+    echo
+    say "${c_bold}Secure Boot is ready on this device.${c_off}"
+    if ! mok_enrolled; then
+        cat <<EOF
+
+${c_bold}Next steps (takes ~30 seconds, once):${c_off}
+  1. Restart the device. A blue ${c_bold}"Perform MOK management"${c_off} screen appears.
+  2. Choose ${c_bold}Enroll MOK${c_off} -> ${c_bold}Continue${c_off} -> ${c_bold}Yes${c_off}.
+  3. Enter the one-time code: ${c_bold}$DEFAULT_MOK_PW${c_off}  (then choose ${c_bold}Reboot${c_off}).
+  4. If Secure Boot is still off in firmware, turn it on in BIOS/UEFI setup
+     (you can use option 3 in this menu after enrolling).
+EOF
+    elif ! secure_boot_on; then
+        echo "Your device's MOK is already enrolled. Turn Secure Boot ON in firmware setup."
+    fi
+
+    # Warn LUKS2 + TPM2 users about upgrading TPM2 unlock to signed PCR 11
+    if command -v termos-encrypt >/dev/null; then
+        local enc_line enc_state enc_dev
+        enc_line=$(termos-encrypt --status 2>/dev/null || true)
+        read -r enc_state enc_dev _ <<<"$enc_line"
+        if [ "$enc_state" = encrypted ] && [ -b "${enc_dev:-}" ] \
+           && cryptsetup luksDump "$enc_dev" 2>/dev/null | grep -q 'systemd-tpm2'; then
+            cat <<EOF
+
+${c_ylw}${c_bold}Note for LUKS2 + TPM2 unlock:${c_off}
+  Turning Secure Boot on changes PCR 7, so the first start with Secure Boot
+  enabled will ask for your disk passphrase once. After signing in, open
+  ${c_bold}Settings > Lock screen > Manage...${c_off} and turn TPM2 unlock off and back on
+  to bind it to Secure Boot + your signed UKI (PCR 7 + signed PCR 11).
+EOF
+        fi
+    fi
+}
+
+# ---- CLI dispatch -----------------------------------------------------------
+case "${1:-}" in
+    -h|--help)
+        sed -n '2,13p' "$0"
+        exit 0 ;;
+    --status)
+        print_status
+        exit 0 ;;
+    --fetch-shim)
+        shift
+        fetch_shim "${1:-$SHIM_DIR}"
+        exit 0 ;;
+    --init-keys)
+        shift
+        init_keys "${1:-}"
+        exit 0 ;;
+    --install-efi)
+        install_efi
+        exit 0 ;;
+    --enroll-mok)
+        shift
+        enroll_mok "$@"
+        exit 0 ;;
+    --sync)
+        sync_bootloader
+        exit 0 ;;
+    --sync-shim)
+        sync_shim
+        exit 0 ;;
+    --verify)
+        verify_all
+        exit $? ;;
+    enable)
+        enable_secureboot
+        exit 0 ;;
+    "") ;;
+    *) die "unknown command: $1 (try --help)" ;;
+esac
+
+# ---- interactive menu -------------------------------------------------------
+if [[ $EUID -ne 0 ]]; then
+    exec sudo "$0" "$@"
+fi
+
+if [ ! -d /sys/firmware/efi ] || [ "$(fw_bits)" != 64 ]; then
+    printf '%sSecure Boot: not supported on this firmware%s (%s-bit UEFI)\n\n' \
+        "$c_bold" "$c_off" "$(fw_bits || echo non)"
+    echo "termOS Secure Boot requires 64-bit UEFI firmware."
+    read -rp "Press Enter to close" _ || true
+    exit 0
+fi
+
+while :; do
+    st=$(print_status)
+    echo
+    case "$st" in
+        active)
+            printf '%sSecure Boot: ACTIVE%s (MOK enrolled, UKI signed)\n\n' "$c_grn$c_bold" "$c_off" ;;
+        ready)
+            printf '%sSecure Boot: READY%s (MOK enrolled — turn Secure Boot ON in firmware)\n\n' "$c_ylw$c_bold" "$c_off" ;;
+        pending)
+            printf '%sSecure Boot: PENDING ENROLLMENT%s (restart to enroll MOK in blue screen)\n\n' "$c_ylw$c_bold" "$c_off" ;;
+        needs-enroll)
+            printf '%sSecure Boot: KEYS NOT ENROLLED%s (UKI & shim installed; queue MOK below)\n\n' "$c_ylw$c_bold" "$c_off" ;;
+        *)
+            printf '%sSecure Boot: NOT SET UP%s\n\n' "$c_bold" "$c_off"
+            cat <<EOF
+Enabling Secure Boot switches this installation to:
+  * Microsoft-signed shim + per-device MOK (works on any 64-bit UEFI device,
+    no BIOS "Setup Mode" or key clearing needed).
+  * A signed Unified Kernel Image (kernel + initramfs + command line signed
+    together) that auto-updates on every pacman -Syu.
+  * Signed TPM2 PCR 11 policies for LUKS2 auto-unlock.
+
+EOF
+            ;;
+    esac
+
+    if [[ $st == unconfigured* ]]; then
+        echo "  1) Set up Secure Boot now"
+        echo "  q) Quit"
+        echo
+        read -rp "Choice: " ch
+        case "$ch" in
+            1) enable_secureboot || true ;;
+            q|Q) exit 0 ;;
+        esac
+    else
+        if [ "$st" != active ] && [ "$st" != ready ]; then
+            echo "  1) Queue MOK enrollment (one-time code: $DEFAULT_MOK_PW)"
+        fi
+        echo "  2) Verify Secure Boot signatures"
+        if ! secure_boot_on; then
+            echo "  3) Reboot into firmware setup (to turn Secure Boot ON)"
+        fi
+        echo "  4) Rebuild UKI and re-sign bootloader"
+        echo "  q) Quit"
+        echo
+        read -rp "Choice: " ch
+        case "$ch" in
+            1)
+                if [ "$st" != active ] && [ "$st" != ready ]; then
+                    enroll_mok --der "$MOK_DER" --password "$DEFAULT_MOK_PW" || true
+                fi ;;
+            2)
+                verify_all || true ;;
+            3)
+                if ! secure_boot_on; then
+                    read -rp "Reboot into UEFI firmware setup now? [y/N] " yn
+                    if [[ $yn =~ ^[Yy]$ ]]; then
+                        systemctl reboot --firmware-setup \
+                            || warn "Firmware did not accept reboot-to-setup; restart manually and open BIOS/UEFI."
+                    fi
+                fi ;;
+            4)
+                fetch_shim "$SHIM_DIR" && mkinitcpio -P && install_efi && verify_all || true ;;
+            q|Q)
+                exit 0 ;;
+        esac
+    fi
+done

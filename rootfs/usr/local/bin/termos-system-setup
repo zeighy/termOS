@@ -10,7 +10,14 @@ esac
 
 [ -n "$now" ] && systemctl daemon-reload
 systemctl enable $now NetworkManager.service bluetooth.service termos-power.service \
-    systemd-timesyncd.service fstrim.timer systemd-boot-update.service termos-console.service
+    systemd-timesyncd.service fstrim.timer termos-console.service
+if [ -f /etc/termos/secureboot/mok.key ]; then
+    # shim + pacman hook manage the signed systemd-boot copy (grubx64.efi)
+    systemctl disable systemd-boot-update.service >/dev/null 2>&1 || true
+    [ -n "$now" ] && [ -x /usr/local/bin/termos-secureboot ] && /usr/local/bin/termos-secureboot --sync || true
+else
+    systemctl enable $now systemd-boot-update.service
+fi
 systemctl mask NetworkManager-wait-online.service
 # security keys, smart cards, and lock-screen PIN helper: all socket-activated
 systemctl enable $now pcscd.socket termos-pin.socket
@@ -66,6 +73,9 @@ fi
 if [ -n "$now" ] && [ -f /etc/mkinitcpio.conf.d/termos.conf ] \
    && ! grep -q '\bplymouth\b' /etc/mkinitcpio.conf.d/termos.conf; then
     sed -i 's/\bkms\b/kms plymouth/' /etc/mkinitcpio.conf.d/termos.conf
+    if [ -f /etc/kernel/cmdline ] && ! grep -q '\bsplash\b' /etc/kernel/cmdline; then
+        sed -i 's/\bquiet\b/quiet splash/' /etc/kernel/cmdline
+    fi
     entry=/boot/loader/entries/termos.conf
     [ -f "$entry" ] && ! grep -q '\bsplash\b' "$entry" && sed -i '/^options/s/\bquiet\b/quiet splash/' "$entry"
     mkinitcpio -P || true

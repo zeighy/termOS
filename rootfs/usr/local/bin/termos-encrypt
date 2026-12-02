@@ -44,15 +44,18 @@ ${c_bold}What enabling full-disk encryption (LUKS2) changes:${c_off}
      this device has a TPM2 chip and you turn on TPM2 unlock (offered while
      encrypting, and later in Settings > Lock screen).
   4. The initramfs adds the ${c_bold}sd-encrypt${c_off} hook, and /etc/fstab plus
-     /boot/loader/entries/termos.conf are updated to boot /dev/mapper/cryptroot.
+     the boot configuration are updated to boot /dev/mapper/cryptroot.
   5. ${c_red}${c_bold}If you forget the passphrase (and have no recovery key), your data
      cannot be recovered.${c_off}
 EOF
 }
 
 # ---- TPM2 unlock ------------------------------------------------------------
-# Bound to PCR 7 (the Secure Boot state), so kernel and initramfs updates keep working.
+# Bound to PCR 7 (Secure Boot state) — and on UKI+Secure Boot installs, also to
+# signed PCR 11 policies (/etc/termos/secureboot/tpm2-pcr-public.pem) so foreign
+# Microsoft-signed live USBs cannot unlock the disk and kernel updates keep working.
 SB_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-e7da2bd1e7de
+DEFAULT_PCR_PUB=/etc/termos/secureboot/tpm2-pcr-public.pem
 tpm2_present() { [ -e /dev/tpmrm0 ]; }
 secure_boot_on() { [ "$(od -An -tu1 -j4 -N1 "$SB_VAR" 2>/dev/null | tr -d ' ')" = 1 ]; }
 
@@ -66,14 +69,22 @@ so no keyboard is needed: the device starts straight to the PIN lock screen.
     The boot then asks for the passphrase, and you can turn TPM2 unlock on
     again in Settings > Lock screen.
 EOF
-    if secure_boot_on; then
+    if secure_boot_on && [ -r "$DEFAULT_PCR_PUB" ]; then
+        echo "  * Secure Boot and signed UKI are active: the TPM only unlocks the disk for this device's signed termOS image."
+    elif secure_boot_on; then
         echo "  * Secure Boot is on: the TPM only unlocks the disk for software it trusts."
+    elif [ -r "$DEFAULT_PCR_PUB" ]; then
+        cat <<EOF
+  * Bound to this device's signed UKI (PCR 11) and Secure Boot state (PCR 7).
+    Turn Secure Boot ON in firmware for full protection; after turning it on,
+    enter the passphrase once and re-enroll TPM2 in Settings > Lock screen.
+EOF
     else
         cat <<EOF
   * Secure Boot is OFF here, so anyone who starts this device from their own
     USB stick can have the TPM unlock the disk too. TPM2 unlock then protects
-    storage taken out of the device, not a stolen device. If theft is the
-    worry, type the passphrase instead.
+    storage taken out of the device, not a stolen device. Turn Secure Boot on
+    after installing (and re-enroll TPM2), or type the passphrase instead.
 EOF
     fi
 }
@@ -103,14 +114,20 @@ tpm2_unlock_works() {
     cryptsetup open --test-passphrase --token-only --token-type systemd-tpm2 "$1" </dev/null >/dev/null 2>&1
 }
 
-enroll_tpm2() {   # <luks device> [file holding the passphrase]; replaces an earlier TPM2 slot
+enroll_tpm2() {   # <luks device> [passphrase file] [pcr public key]
+    local dev=$1 keyf=${2:-} pub=${3:-}
     local args=(--tpm2-device=auto --tpm2-pcrs=7 --wipe-slot=tpm2)
-    [ -n "${2:-}" ] && args+=(--unlock-key-file="$2")
-    systemd-cryptenroll "${args[@]}" "$1"
+    [ -n "$pub" ] && args+=(--tpm2-public-key="$pub" --tpm2-public-key-pcrs=11)
+    [ -n "$keyf" ] && args+=(--unlock-key-file="$keyf")
+    systemd-cryptenroll "${args[@]}" "$dev"
 }
 
-# test the chip, enroll, then prove the new slot opens the disk; undo it if not
-setup_tpm2() {   # <luks device> [file holding the passphrase]
+# test the chip, enroll, then verify the new slot; undo it if not
+setup_tpm2() {   # <luks device> [passphrase file] [pcr public key]
+    local dev=$1 keyf=${2:-} pub=${3:-}
+    if [ -z "$pub" ] && [ -r "$DEFAULT_PCR_PUB" ]; then
+        pub=$DEFAULT_PCR_PUB
+    fi
     say "Testing the TPM2 chip"
     if ! tpm2_selftest; then
         warn "The TPM2 chip failed a test (sealing and unsealing a test secret)."
@@ -118,19 +135,30 @@ setup_tpm2() {   # <luks device> [file holding the passphrase]
         return 1
     fi
     say "Adding TPM2 unlock"
-    if ! enroll_tpm2 "$@"; then
+    if ! enroll_tpm2 "$dev" "$keyf" "$pub"; then
         warn "TPM2 unlock could not be added; the passphrase works as before."
         return 1
+    fi
+    if [ -n "$pub" ]; then
+        # Signed PCR 11 (enter-initrd) cannot be unsealed from userspace or the live USB,
+        # because PCR 11 has already moved past enter-initrd (or hasn't booted the UKI yet).
+        if ! tpm2_enrolled "$dev"; then
+            warn "The TPM2 token was not found in the LUKS2 header; removing slot."
+            systemd-cryptenroll --wipe-slot=tpm2 "$dev" >/dev/null 2>&1 || true
+            return 1
+        fi
+        say "TPM2 unlock enrolled (bound to PCR 7 + signed UKI PCR 11)."
+        return 0
     fi
     if [ ! -e "$TPM2_TOKEN_PLUGIN" ]; then
         warn "Could not test the new TPM2 slot ($TPM2_TOKEN_PLUGIN is missing)."
         return 0
     fi
     say "Checking that the TPM2 chip can unlock the disk"
-    if ! tpm2_unlock_works "$1"; then
+    if ! tpm2_unlock_works "$dev"; then
         warn "The TPM2 chip could not unlock the disk in a test, so TPM2 unlock was"
         warn "removed again. The passphrase works as before."
-        systemd-cryptenroll --wipe-slot=tpm2 "$1" >/dev/null 2>&1 || true
+        systemd-cryptenroll --wipe-slot=tpm2 "$dev" >/dev/null 2>&1 || true
         return 1
     fi
     say "TPM2 unlock works."
@@ -147,6 +175,32 @@ set_entry_tpm2() {   # <boot entry> on|off: tell systemd-cryptsetup to try the T
             sed -i -E '/^options/s/$/ rd.luks.options=tpm2-device=auto/' "$entry"
         fi
     fi
+}
+
+set_cmdline_tpm2() {   # </etc/kernel/cmdline> on|off
+    local f=$1
+    [ -f "$f" ] || return 1
+    sed -i -E 's/tpm2-device=auto,?//g; s/,( |$)/\1/g; s/(^| )rd\.luks\.options=( |$)/\1/g; s/  +/ /g; s/^ +//; s/ +$//' "$f"
+    if [ "$2" = on ]; then
+        if grep -q 'rd\.luks\.options=' "$f"; then
+            sed -i -E 's/rd\.luks\.options=/rd.luks.options=tpm2-device=auto,/' "$f"
+        else
+            sed -i -E 's/$/ rd.luks.options=tpm2-device=auto/' "$f"
+        fi
+    fi
+}
+
+set_boot_tpm2() {   # <root prefix ("" or /mnt)> on|off
+    local root=$1 mode=$2
+    if [ -f "$root/etc/kernel/cmdline" ] && [ -f "$root/etc/kernel/uki.conf" ]; then
+        set_cmdline_tpm2 "$root/etc/kernel/cmdline" "$mode" || return 1
+        if [ -z "$root" ]; then
+            say "Rebuilding signed Unified Kernel Image"
+            mkinitcpio -P || return 1
+        fi
+        return 0
+    fi
+    set_entry_tpm2 "$root/boot/loader/entries/termos.conf" "$mode"
 }
 
 # ---- one-shot commands --------------------------------------------------------
@@ -167,12 +221,19 @@ case "${1:-}" in
         exit 0 ;;
     --enroll-tpm2)
         [[ $EUID -eq 0 ]] || die "run as root"
-        [ -b "${2:-}" ] || die "usage: termos-encrypt --enroll-tpm2 DEVICE  (passphrase on stdin)"
+        shift
+        pcr_pub=""
+        if [ "${1:-}" = --pcr-pubkey ]; then
+            pcr_pub=${2:-}
+            [ -r "$pcr_pub" ] || die "PCR public key not readable: $pcr_pub"
+            shift 2
+        fi
+        [ -b "${1:-}" ] || die "usage: termos-encrypt --enroll-tpm2 [--pcr-pubkey PATH] DEVICE  (passphrase on stdin)"
         tpm2_present || die "this device has no TPM2 chip"
         keyf=$(mktemp /run/termos-luks.XXXXXX)   # 0600, in RAM
         trap 'rm -f "$keyf"' EXIT
         cat > "$keyf"
-        setup_tpm2 "$2" "$keyf"
+        setup_tpm2 "$1" "$keyf" "$pcr_pub"
         exit $? ;;
 esac
 
@@ -237,9 +298,14 @@ EOF
         umount "$MNT"
         die "$ROOT is missing the sd-encrypt initramfs hook; update termOS first"
     fi
-    local avail_kb keymap
+    local avail_kb keymap live_pcr_pub=""
     avail_kb=$(df -k --output=avail "$MNT" | tail -n1 | tr -d ' ')
     keymap=$(sed -n 's/^KEYMAP=//p' "$MNT/etc/vconsole.conf" 2>/dev/null | tr -d '"' | head -n1)
+    if [ -r "$MNT/etc/termos/secureboot/tpm2-pcr-public.pem" ]; then
+        live_pcr_pub=$(mktemp /run/termos-pcrpub.XXXXXX)
+        cp -f "$MNT/etc/termos/secureboot/tpm2-pcr-public.pem" "$live_pcr_pub"
+        trap 'rm -f "${live_pcr_pub:-}"' EXIT
+    fi
     umount "$MNT"
     (( avail_kb >= 262144 )) || die "$ROOT has less than 256 MB free (${avail_kb} KB); free up space first"
 
@@ -298,7 +364,9 @@ EOF
     say "Opening encrypted root and expanding filesystem"
     printf '%s' "$p1" | cryptsetup open --key-file=- "$ROOT" cryptroot
     if (( tpm )); then
-        if ! printf '%s' "$p1" | "$0" --enroll-tpm2 "$ROOT"; then
+        local -a enroll_args=(--enroll-tpm2)
+        [ -n "${live_pcr_pub:-}" ] && enroll_args+=(--pcr-pubkey "$live_pcr_pub")
+        if ! printf '%s' "$p1" | "$0" "${enroll_args[@]}" "$ROOT"; then
             tpm=0
             warn "Every boot will ask for the passphrase. You can try TPM2 unlock again"
             warn "later in Settings > Lock screen."
@@ -324,6 +392,10 @@ EOF
     # Point /etc/fstab root entry at /dev/mapper/cryptroot (keep UUID intact too; cryptroot works with both)
     sed -i -E "s|^UUID=[^[:space:]]+([[:space:]]+/[[:space:]])|/dev/mapper/cryptroot\1|" "$MNT/etc/fstab"
 
+    if [ -f "$MNT/etc/kernel/cmdline" ]; then
+        sed -i -E "s|root=UUID=[^[:space:]]+|rd.luks.name=${luks_uuid}=cryptroot rd.luks.options=discard root=/dev/mapper/cryptroot|" "$MNT/etc/kernel/cmdline"
+        (( tpm )) && set_cmdline_tpm2 "$MNT/etc/kernel/cmdline" on
+    fi
     local entry="$MNT/boot/loader/entries/termos.conf"
     if [ -f "$entry" ]; then
         sed -i -E "s|root=UUID=[^[:space:]]+|rd.luks.name=${luks_uuid}=cryptroot rd.luks.options=discard root=/dev/mapper/cryptroot|" "$entry"
@@ -376,7 +448,6 @@ if [[ $EUID -ne 0 ]]; then
     exec sudo "$0" "$@"
 fi
 
-entry=/boot/loader/entries/termos.conf
 while :; do
     echo
     printf '%sDisk encryption: LUKS2 active%s (%s -> %s)\n\n' "$c_bold" "$c_off" "$backing" "$mapper"
@@ -412,7 +483,7 @@ while :; do
             tpm2_present || continue
             if (( tpm_on )); then
                 if systemd-cryptenroll --wipe-slot=tpm2 "$backing"; then
-                    set_entry_tpm2 "$entry" off || true
+                    set_boot_tpm2 "" off || true
                     say "TPM2 unlock is off. Every boot asks for the disk passphrase again."
                 fi
                 continue
@@ -424,7 +495,7 @@ while :; do
             [[ $yn =~ ^[Yy]$ ]] || continue
             echo "Enter the current disk passphrase when asked."
             if setup_tpm2 "$backing"; then
-                set_entry_tpm2 "$entry" on || warn "could not update $entry"
+                set_boot_tpm2 "" on || warn "could not update boot configuration"
                 say "TPM2 unlock is on. It takes effect from the next start."
             fi ;;
         q|Q)
