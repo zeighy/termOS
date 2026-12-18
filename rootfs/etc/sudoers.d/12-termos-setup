@@ -1,0 +1,4 @@
+# termOS: allow the temporary first-time setup user to apply initial provisioning
+# (the helper itself refuses to run unless /var/lib/termos/setup-pending exists,
+# and the termos-setup user is deleted as soon as setup finishes)
+termos-setup ALL=(root) NOPASSWD: /usr/local/bin/termos-setup-apply

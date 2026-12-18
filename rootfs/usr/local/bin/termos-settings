@@ -4,13 +4,14 @@
   termos-settings [display|power|lock|keys|wifi|network|sound|wallpaper|keyboard|system]
 """
 import glob
+import json
 import os
 import re
 import shutil
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "termos"))
-from termosui import bluetooth, core, keyspage, netinfo, screens, ui, widgets  # noqa: E402
+from termosui import bluetooth, core, keyspage, netinfo, screens, secrets_client as secret, ui, widgets  # noqa: E402
 
 import gi  # noqa: E402
 
@@ -778,6 +779,11 @@ class Settings(Gtk.ApplicationWindow):
                   "Optional, about 300 MB. Also updates the system.")
         p.row("Welcome guide", ui.button("Open", lambda: core.spawn("termos-welcome")))
 
+        p.section("Reset")
+        p.row("Factory reset",
+              ui.button("Factory reset…", self.factory_reset_dialog, "danger", icon_name="restart"),
+              "Erase all user data, accounts, apps and settings, then set up this device as new")
+
         p.section("About")
         version = core.slurp("/etc/termos/version")
         info = [("termOS", version)] if version else []
@@ -792,6 +798,145 @@ class Settings(Gtk.ApplicationWindow):
         info.append(("Storage", f"{du.free / 1e9:.1f} GB free of {du.total / 1e9:.1f} GB"))
         for key, value in info:
             p.row(key, ui.label(value, "sub", wrap=True, xalign=1.0))
+
+    def factory_reset_dialog(self):
+        dlg = Gtk.Dialog(title="Factory reset termOS", transient_for=self, modal=True)
+        ui.classes(dlg, "termos")
+        dlg.set_default_size(520, 560)
+        area = dlg.get_content_area()
+        area.set_border_width(14)
+        area.set_spacing(10)
+
+        body = ui.vbox(10)
+        body.set_border_width(4)
+        body.pack_start(ui.label("Factory reset this device?", "title", wrap=True), False, False, 0)
+        body.pack_start(ui.label(
+            "This restarts the device and erases:\n"
+            "• All user accounts, files, SSH keys, browser data and app settings\n"
+            "• Saved Wi-Fi networks, Bluetooth devices, Tailscale sign-in and SSH server keys\n"
+            "• Your lock-screen PIN, account password and system settings",
+            "sub", wrap=True), False, False, 0)
+
+        has_pkglist = os.path.isfile("/etc/termos/packages.x86_64")
+        remove_cb = Gtk.CheckButton.new_with_label("Remove extra apps installed after setup")
+        remove_cb.set_active(has_pkglist)
+        remove_cb.set_sensitive(has_pkglist)
+        body.pack_start(remove_cb, False, False, 2)
+        body.pack_start(ui.label(
+            "Unchecking this keeps extra packages installed with pacman, which may leave behind "
+            "some package settings or data." if has_pkglist else
+            "Baseline package list is not present yet (run Update termOS once more to enable "
+            "removing extra apps). Installed packages will be kept.",
+            "sub", wrap=True), False, False, 0)
+
+        action_box = ui.hbox(10)
+        action_box.pack_start(ui.label("After resetting", "row-label"), True, True, 0)
+        action_combo = ui.combo([
+            ("reboot", "Restart and set up as new"),
+            ("poweroff", "Power off (ready for a new owner)"),
+        ], "reboot")
+        action_box.pack_end(action_combo, False, False, 0)
+        body.pack_start(action_box, False, False, 4)
+
+        encrypted, _ = core.disk_encrypted()
+        if encrypted:
+            body.pack_start(ui.label(
+                "Disk encryption (LUKS2) stays enabled across the reset. On the next start, your "
+                "current disk passphrase (or TPM2, if enabled) unlocks the disk to enter setup, "
+                "where you can change the disk passphrase (using the current passphrase) and "
+                "remove old recovery keys.",
+                "sub", wrap=True), False, False, 2)
+
+        body.pack_start(ui.label(
+            "Disclaimer: While factory reset attempts to remove all user data and settings on this "
+            "device, the only guaranteed way to return the storage to a completely clean state is "
+            "to reinstall termOS from the install USB.",
+            "sub", "warn", wrap=True), False, False, 4)
+
+        pw_entry = widgets.secret_entry("Account password to confirm")
+        body.pack_start(pw_entry, False, False, 4)
+        err_lbl = ui.label("", "error", wrap=True)
+        body.pack_start(err_lbl, False, False, 0)
+
+        sw = ui.scrolled(body)
+        sw.set_min_content_height(360)
+        area.pack_start(sw, True, True, 0)
+
+        state = {"busy": False, "alive": True}
+        dlg.connect("destroy", lambda _w: state.__setitem__("alive", False))
+
+        cancel_btn = ui.button("Cancel", lambda: None if state["busy"] else dlg.destroy())
+        reset_btn = ui.button("Erase and reset", None, "danger")
+
+        def submit():
+            if state["busy"]:
+                return
+            pw = pw_entry.get_text()
+            if not pw:
+                err_lbl.set_text("Enter your account password to confirm.")
+                pw_entry.grab_focus()
+                return
+            state["busy"] = True
+            cancel_btn.set_sensitive(False)
+            reset_btn.set_sensitive(False)
+            pw_entry.set_sensitive(False)
+            err_lbl.set_text("Verifying password and restarting…")
+            ui.set_class(err_lbl, "error", False)
+            ui.set_class(err_lbl, "sub", True)
+
+            action = action_combo.get_active_id() or "reboot"
+            extras = "remove-extras" if remove_cb.get_active() else "keep-extras"
+
+            def work():
+                return core.run("sudo", "-n", core.ROOT_HELPER, "factory-reset",
+                                action, extras, stdin=f"{pw}\n", timeout=40)
+
+            def done(r):
+                if not state["alive"]:
+                    return
+                if r is not None and r.returncode == 0:
+                    err_lbl.set_text("Restarting into factory reset…")
+                    return
+                state["busy"] = False
+                cancel_btn.set_sensitive(True)
+                reset_btn.set_sensitive(True)
+                pw_entry.set_sensitive(True)
+                ui.set_class(err_lbl, "sub", False)
+                ui.set_class(err_lbl, "error", True)
+                msg = "Could not start factory reset."
+                if r is not None:
+                    raw = (r.stderr or r.stdout).strip()
+                    try:
+                        info = json.loads(raw)
+                    except ValueError:
+                        info = {}
+                    if r.returncode == secret.WAIT and info.get("password_wait"):
+                        msg = f"Too many attempts. Try again in {secret.wait_text(info['password_wait'])}."
+                    elif r.returncode == secret.WRONG:
+                        msg = "Wrong account password."
+                    elif info.get("error"):
+                        msg = info["error"]
+                    elif raw:
+                        msg = raw
+                err_lbl.set_text(msg)
+                pw_entry.set_text("")
+                pw_entry.grab_focus()
+
+            ui.background(work, done)
+
+        reset_btn.connect("clicked", lambda _b: submit())
+        pw_entry.connect("activate", lambda _e: submit())
+
+        btns = ui.hbox(8)
+        btns.set_homogeneous(True)
+        btns.add(cancel_btn)
+        btns.add(reset_btn)
+        area.pack_start(btns, False, False, 4)
+
+        dlg.show_all()
+        dlg.run()
+        if state["alive"]:
+            dlg.destroy()
 
 
 if __name__ == "__main__":

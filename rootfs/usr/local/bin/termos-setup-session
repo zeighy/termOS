@@ -1,0 +1,67 @@
+#!/bin/bash
+# termOS first-time setup (OOBE) session, started by termos-setup.service on tty1.
+# Launches a minimal locked-down labwc session hosting the touch-friendly setup
+# wizard (with squeekboard support), and falls back to a console wizard if
+# Wayland fails to start.
+trap ':' INT QUIT TSTP
+PATH=/usr/local/bin:/usr/bin:/usr/local/sbin
+export PATH
+[ -r /etc/termos/session.env ] && . /etc/termos/session.env
+export HOME=/run/termos-setup
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_CURRENT_DESKTOP=labwc:wlroots
+export XDG_SESSION_DESKTOP=labwc
+export XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=1
+export QT_QPA_PLATFORM="wayland;xcb"
+
+if [ "${1:-}" = --inner ]; then
+    # Running inside labwc (-S): initialize D-Bus activation for squeekboard,
+    # configure display scale/rotation, and show the setup wizard.
+    dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE LABWC_PID 2>/dev/null || true
+    termos-apply-settings theme >/dev/null 2>&1 || true
+    swaybg -c '#1e1e2e' >/dev/null 2>&1 &
+    bg_pid=$!
+    termos-display-setup gate >/dev/null 2>&1 &
+    termos-setup
+    rc=$?
+    termos-rotate stop >/dev/null 2>&1 || true
+    kill "$bg_pid" 2>/dev/null || true
+    exit "$rc"
+fi
+
+[ -f /var/lib/termos/setup-pending ] || exit 0
+mkdir -p "$HOME/labwc" "$XDG_CONFIG_HOME/termos" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+cd "$HOME" || exit 1
+
+panel=""
+for c in /sys/class/drm/card*-eDP-* /sys/class/drm/card*-DSI-* /sys/class/drm/card*-LVDS-*; do
+    [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
+    panel=${c##*/}; panel=${panel#*-}; break
+done
+sed "s/TERMOS_PANEL/${panel:-none}/g" /usr/local/share/termos/setup-rc.xml > "$HOME/labwc/rc.xml"
+
+fails_file="$HOME/gui-fails"
+fails=$(cat "$fails_file" 2>/dev/null || echo 0)
+[[ $fails =~ ^[0-9]+$ ]] || fails=0
+
+if (( fails < 2 )); then
+    start_ts=$(date +%s)
+    labwc -C "$HOME/labwc" -S "/usr/local/bin/termos-setup-session --inner"
+    [ ! -f /var/lib/termos/setup-pending ] && exit 0
+    elapsed=$(( $(date +%s) - start_ts ))
+    if (( elapsed < 4 )); then
+        fails=$((fails + 1))
+    else
+        fails=0
+    fi
+    printf '%d\n' "$fails" > "$fails_file"
+    if (( fails < 2 )); then
+        exit 1
+    fi
+fi
+
+# Graphical setup could not start: fall back to interactive console setup on tty1
+exec /usr/local/bin/termos-setup --cli </dev/tty1 >/dev/tty1 2>&1

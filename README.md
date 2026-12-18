@@ -225,7 +225,7 @@ Open it from Quick Settings (⚙) or the apps tray.
 | Sound       | **output & microphone device selector**, output/mic volume, mute |
 | Wallpaper   | built-in or own pictures (`~/Pictures/Wallpapers`), any image, or a plain colour |
 | Keyboard    | hardware keyboard layout, **touchpad tap-to-click, natural scroll, disable-while-typing, pointer speed**, show/hide on-screen keyboard |
-| System      | device name, timezone, update, optional CJK fonts, device info |
+| System      | device name, timezone, update, optional CJK fonts, **factory reset**, device info |
 
 Settings that need admin rights (SSH server, hostname, timezone and
 power button) go through `/usr/local/bin/termos-root-helper`. sudo
@@ -392,6 +392,17 @@ must be signed.
   device can still be updated by hand with `TERMOS_ALLOW_UNSIGNED=1 termos-update`.
 
 Your settings (`~/.config/termos/*.conf`) are kept. Restart afterwards.
+
+### Factory reset
+
+*Settings › System › Factory reset…* (or `termos-factory-reset` in a terminal) wipes user data and resets termOS to a fresh first-time setup without needing the install USB:
+
+* Requires your account password to confirm, then reboots into an offline early-boot reset (`termos-factory-reset.service`) before any user session or network service starts.
+* Erases all user accounts and home directories, SSH keys, browser profiles, app settings, lock-screen PINs, saved Wi-Fi networks, Bluetooth pairings, Tailscale sign-in, SSH server host keys, logs, caches, and system settings (hostname, timezone, keyboard layout, power settings, machine ID).
+* **Extra apps:** removes packages installed after initial setup by default (restoring the baseline in `/etc/termos/packages.x86_64`). You can uncheck this option to keep extra packages, though keeping them may retain some package settings or data.
+* **After resetting:** either restart straight into the touch-friendly setup wizard (`termos-setup`, with on-screen keyboard and console fallback) to create a new account, PIN, device name, timezone and Wi-Fi — then boot to the lock screen — or power off ready for a new owner.
+* **Disk encryption (LUKS2):** remains active across the reset; the current passphrase (or TPM2, if enabled) unlocks the next start into setup, where you can change the disk passphrase and wipe old recovery keys. Secure Boot (shim + MOK + signed UKI) stays intact.
+* *Disclaimer:* while factory reset attempts to remove all user data and settings on the device, the only guaranteed way to return the storage to a completely clean state is to reinstall termOS from the install USB.
 
 **Updating from a version without the lock screen:** that update switches
 the device from auto-login to the lock screen. At the next start it asks

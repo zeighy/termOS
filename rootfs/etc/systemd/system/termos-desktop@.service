@@ -5,6 +5,8 @@ Wants=dbus.socket systemd-logind.service termos-pin.socket
 Conflicts=getty@tty1.service
 Before=graphical.target
 ConditionPathExists=/dev/tty0
+ConditionPathExists=!/var/lib/termos/factory-reset.pending
+ConditionPathExists=!/var/lib/termos/setup-pending
 StartLimitIntervalSec=0
 
 [Service]

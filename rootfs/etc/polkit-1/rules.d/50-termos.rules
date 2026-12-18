@@ -1,7 +1,19 @@
 // Let the logged-in local user manage Wi-Fi, Bluetooth and USB drives without a
 // password prompt (there is no polkit agent in this minimal desktop).
 polkit.addRule(function(action, subject) {
-    if (!subject.local || !subject.active || !subject.isInGroup("wheel"))
+    if (!subject.local || !subject.active)
+        return;
+    // Temporary user during first-time setup (deleted as soon as setup completes)
+    if (subject.user == "termos-setup") {
+        if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 ||
+            action.id == "org.freedesktop.login1.reboot" ||
+            action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+            action.id == "org.freedesktop.login1.power-off" ||
+            action.id == "org.freedesktop.login1.power-off-multiple-sessions")
+            return polkit.Result.YES;
+        return;
+    }
+    if (!subject.isInGroup("wheel"))
         return;
     if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 ||
         action.id.indexOf("org.freedesktop.udisks2.filesystem-mount") == 0 ||

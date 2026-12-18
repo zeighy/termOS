@@ -197,8 +197,10 @@ def current_timezone():
 
 
 class TimezonePicker(Gtk.Box):
-    def __init__(self):
+    def __init__(self, on_select=None, initial=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.on_select = on_select
+        self.selected = initial or current_timezone()
         self.zones = sorted(zoneinfo.available_timezones())
         self.now = ui.label("", "row-label", wrap=True)
         self.pack_start(self.now, False, False, 6)
@@ -212,7 +214,8 @@ class TimezonePicker(Gtk.Box):
         self.show_current()
 
     def show_current(self):
-        self.now.set_text(f"Time zone: {current_timezone().replace('_', ' ')}")
+        tz = self.selected if self.on_select else current_timezone()
+        self.now.set_text(f"Time zone: {tz.replace('_', ' ')}")
 
     def show_matches(self):
         ui.clear(self.matches)
@@ -230,6 +233,14 @@ class TimezonePicker(Gtk.Box):
         self.matches.show_all()
 
     def choose(self, zone):
+        if self.on_select:
+            self.selected = zone
+            self.error.set_text("")
+            self.search.set_text("")
+            ui.clear(self.matches)
+            self.show_current()
+            self.on_select(zone)
+            return
         ok, err = core.root_helper("timezone", zone)
         self.error.set_text("" if ok else f"Couldn't change it: {err}")
         if ok:

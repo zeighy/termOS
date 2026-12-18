@@ -65,5 +65,24 @@ case "${1:-}" in
                 fi ;;
             *) die "usage: tailscale on|off|exit-node <tailscale IP>|none" ;;
         esac ;;
-    *) die "usage: ssh|hostname|timezone|powerkey|power|tailscale ..." ;;
+    factory-reset)
+        action=${2:-}
+        extras=${3:-}
+        case "$action" in reboot|poweroff) ;; *) die "usage: factory-reset reboot|poweroff remove-extras|keep-extras" ;; esac
+        case "$extras" in remove-extras|keep-extras) ;; *) die "usage: factory-reset reboot|poweroff remove-extras|keep-extras" ;; esac
+        uid=${SUDO_UID:-0}
+        [[ $uid =~ ^[0-9]+$ && $uid -gt 0 ]] || die "must be called via sudo by a normal user"
+        # Require the caller's account password on stdin; rate-limited and verified by termos-pin
+        pw=""
+        IFS= read -r pw || [ -n "$pw" ]
+        [ -n "$pw" ] || die "account password is required"
+        pin_rc=0
+        pin_out=$(printf '%s\n' "$pw" | SUDO_UID="$uid" /usr/local/bin/termos-pin verify-password) || pin_rc=$?
+        unset pw
+        if (( pin_rc != 0 )); then
+            printf '%s\n' "$pin_out" >&2
+            exit "$pin_rc"
+        fi
+        exec /usr/local/bin/termos-factory-reset --arm "$action" "$extras" ;;
+    *) die "usage: ssh|hostname|timezone|powerkey|power|tailscale|factory-reset ..." ;;
 esac

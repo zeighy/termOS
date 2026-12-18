@@ -1,0 +1,464 @@
+#!/bin/bash
+# termOS factory reset: wipe user data, accounts, credentials, app state, and
+# system settings offline on the next boot, then start first-time setup as new.
+#
+#   termos-factory-reset                                   interactive terminal flow
+#   termos-factory-reset --arm [reboot|poweroff] [remove-extras|keep-extras]
+#                                                          root only (called by termos-root-helper)
+#   termos-factory-reset --apply                           root only (called at early boot by
+#                                                          termos-factory-reset.service)
+set -euo pipefail
+
+PENDING=/var/lib/termos/factory-reset.pending
+SETUP_PENDING=/var/lib/termos/setup-pending
+HALT_MARK=/run/termos-reset-halting
+PKGLIST=/etc/termos/packages.x86_64
+SETUP_USER=termos-setup
+
+c_bold=$'\e[1m'; c_red=$'\e[31m'; c_grn=$'\e[32m'; c_ylw=$'\e[33m'; c_off=$'\e[0m'
+say()  { printf '%s==>%s %s\n' "$c_grn$c_bold" "$c_off" "$*"; }
+warn() { printf '%sWARNING:%s %s\n' "$c_ylw$c_bold" "$c_off" "$*" >&2; }
+die()  { printf '%sERROR:%s %s\n' "$c_red$c_bold" "$c_off" "$*" >&2; exit 1; }
+
+plymouth_msg() {
+    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="$1" 2>/dev/null || true
+}
+
+dmi() { cat "/sys/class/dmi/id/$1" 2>/dev/null || true; }
+make_hostname() {
+    local s
+    s=$(dmi product_serial | tr -cd 'A-Za-z0-9')
+    if [[ ${#s} -lt 4 || $s =~ ^(0+|1234567890?|0123456789|Default.*|ToBeFilled.*|SystemSerial.*|None|NotSpecified|NotApplicable|123456789)$ \
+          || $s =~ ^(.)\1+$ ]]; then
+        s=$(dmi board_serial | tr -cd 'A-Za-z0-9')
+        [[ ${#s} -lt 4 || $s =~ ^(0+|Default.*|ToBeFilled.*|None|NotSpecified)$ ]] && s=""
+    fi
+    [[ -n $s ]] || s=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+    printf 'termOS-%s' "${s:0:20}"
+}
+
+arm_reset() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    local action=${1:-reboot} extras=${2:-remove-extras}
+    case "$action" in reboot|poweroff) ;; *) die "invalid action: $action" ;; esac
+    case "$extras" in remove-extras|keep-extras) ;; *) die "invalid extras mode: $extras" ;; esac
+
+    [ -x /usr/local/bin/termos-setup ] || die "termos-setup is missing; update termOS before resetting"
+    [ -f /etc/systemd/system/termos-factory-reset.service ] || die "termos-factory-reset.service is missing"
+    [ -f /etc/systemd/system/termos-setup.service ] || die "termos-setup.service is missing"
+
+    # Verify both boot units are enabled before writing the pending marker and rebooting
+    systemctl enable termos-factory-reset.service termos-setup.service >/dev/null 2>&1 \
+        || die "could not enable factory reset services"
+    systemctl is-enabled --quiet termos-factory-reset.service \
+        || die "termos-factory-reset.service is not enabled; aborting reset"
+    systemctl is-enabled --quiet termos-setup.service \
+        || die "termos-setup.service is not enabled; aborting reset"
+
+    install -d -m 755 /var/lib/termos
+    local tmp
+    tmp=$(mktemp /var/lib/termos/.factory-reset.XXXXXX)
+    chmod 600 "$tmp"
+    cat > "$tmp" <<EOF
+ACTION=$action
+EXTRAS=$extras
+EOF
+    mv -f "$tmp" "$PENDING"
+    sync
+    systemctl reboot
+}
+
+# Unmount any submounts under a directory (deepest first) so we never delete
+# files on SD cards, USB drives, or bind mounts inside /home, /root, /tmp, or /var/tmp.
+unmount_submounts() {
+    local base=${1%/} mp
+    [ -d "$base" ] || return 0
+    while IFS= read -r mp; do
+        [ -n "$mp" ] || continue
+        say "Unmounting $mp before wiping $base"
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || warn "could not unmount $mp"
+    done < <(findmnt -lno TARGET 2>/dev/null | awk -v b="$base/" 'index($0, b) == 1' | sort -r || true)
+}
+
+# Safely wipe all direct children of a directory without crossing mountpoints.
+wipe_dir_contents() {
+    local dir=$1 entry
+    [ -d "$dir" ] || return 0
+    while IFS= read -r -d '' entry; do
+        if findmnt -no TARGET "$entry" >/dev/null 2>&1; then
+            warn "skipping mounted path $entry"
+            continue
+        fi
+        rm -rf --one-file-system -- "$entry" 2>/dev/null || warn "could not fully remove $entry"
+    done < <(find "$dir" -mindepth 1 -maxdepth 1 -print0 2>/dev/null || true)
+}
+
+prune_extra_packages() {
+    [ -r "$PKGLIST" ] || { warn "baseline package list $PKGLIST not found; skipping package cleanup"; return 0; }
+    command -v pacman >/dev/null 2>&1 || return 0
+
+    # Early boot before any update service runs: clear a stale pacman lock if present
+    rm -f /var/lib/pacman/db.lck
+
+    local -a raw_pkgs=() baseline=() installed_explicit=() to_deps=() orphans=()
+    mapfile -t raw_pkgs < <(grep -Ev '^\s*(#|$)' "$PKGLIST" || true)
+    (( ${#raw_pkgs[@]} )) || { warn "empty $PKGLIST; skipping package cleanup"; return 0; }
+
+    local p actual g
+    declare -A keep=()
+    for p in "${raw_pkgs[@]}"; do
+        actual=$(pacman -Qq "$p" 2>/dev/null | head -n1 || true)
+        if [ -n "$actual" ]; then
+            keep["$actual"]=1
+        else
+            # Support package groups or renamed/replaced packages via Provides/Replaces
+            while IFS= read -r g; do
+                [ -n "$g" ] && keep["$g"]=1
+            done < <(pacman -Qqg "$p" 2>/dev/null || true)
+            while IFS= read -r g; do
+                [ -n "$g" ] && keep["$g"]=1
+            done < <(python3 -I - "$p" 2>/dev/null <<'PY' || true
+import subprocess, sys
+want = sys.argv[1]
+out = subprocess.run(["pacman", "-Qi"], capture_output=True, text=True, errors="replace").stdout
+name = ""
+for line in out.splitlines():
+    if line.startswith("Name"):
+        name = line.split(":", 1)[1].strip()
+    elif line.startswith(("Provides", "Replaces")):
+        items = [x.split("=")[0].split("<")[0].split(">")[0] for x in line.split(":", 1)[1].split()]
+        if want in items and name:
+            print(name)
+PY
+            )
+        fi
+    done
+
+    # Guard against a corrupt/incomplete baseline list removing core OS packages
+    for p in base linux labwc gtk3 python networkmanager sudo; do
+        if [[ -z ${keep[$p]:-} ]]; then
+            warn "baseline list is missing core package '$p'; skipping package cleanup"
+            return 0
+        fi
+    done
+
+    baseline=("${!keep[@]}")
+    mapfile -t installed_explicit < <(pacman -Qqe 2>/dev/null || true)
+    for p in "${installed_explicit[@]}"; do
+        [[ -z ${keep[$p]:-} ]] && to_deps+=("$p")
+    done
+
+    say "Restoring package list to termOS defaults"
+    plymouth_msg "Resetting termOS: removing extra apps..."
+    pacman -D --asexplicit --quiet "${baseline[@]}" >/dev/null 2>&1 || true
+    if (( ${#to_deps[@]} )); then
+        pacman -D --asdeps --quiet "${to_deps[@]}" >/dev/null 2>&1 || true
+    fi
+
+    # Iteratively remove packages not hard-required by any baseline package (bounded timeout)
+    local iter
+    for iter in $(seq 1 10); do
+        mapfile -t orphans < <(pacman -Qdttq 2>/dev/null || true)
+        (( ${#orphans[@]} )) || break
+        timeout 180 pacman -Rns --noconfirm "${orphans[@]}" || {
+            warn "could not remove some extra packages (${orphans[*]})"
+            break
+        }
+    done
+}
+
+# Remove unmanaged files in sensitive /etc drop-in directories while always preserving
+# core termOS files.
+clean_unmanaged_etc_dir() {
+    local dir=$1
+    shift
+    local -A allowed=()
+    local f name
+    for name in "$@"; do
+        allowed["$name"]=1
+    done
+    if [ -r /var/lib/termos/managed-files ]; then
+        local prefix="${dir#/}/" rel
+        while IFS= read -r rel; do
+            if [[ $rel == "$prefix"* ]]; then
+                name=${rel#"$prefix"}
+                [[ $name != */* ]] && allowed["$name"]=1
+            fi
+        done < /var/lib/termos/managed-files
+    fi
+    [ -d "$dir" ] || return 0
+    for f in "$dir"/* "$dir"/.*; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        name=${f##*/}
+        [[ $name == . || $name == .. ]] && continue
+        if [[ -z ${allowed[$name]:-} ]]; then
+            # Preserve files owned by an installed Arch package (e.g. openssh's 99-archlinux.conf)
+            if command -v pacman >/dev/null 2>&1 && pacman -Qqo "$f" >/dev/null 2>&1; then
+                continue
+            fi
+            rm -rf -- "$f" 2>/dev/null || true
+        fi
+    done
+}
+
+apply_reset() {
+    [[ $EUID -eq 0 ]] || die "run as root"
+    [ -f "$PENDING" ] || exit 0
+
+    # Never abort mid-reset and leave factory-reset.pending armed on a broken system.
+    # Log any step failure and guarantee the setup handover runs at the end.
+    set +e
+
+    local ACTION=reboot EXTRAS=remove-extras
+    while IFS='=' read -r k v; do
+        case "$k" in
+            ACTION) [[ $v =~ ^(reboot|poweroff)$ ]] && ACTION=$v ;;
+            EXTRAS) [[ $v =~ ^(remove-extras|keep-extras)$ ]] && EXTRAS=$v ;;
+        esac
+    done < "$PENDING"
+
+    say "Starting offline factory reset (action=$ACTION, extras=$EXTRAS)"
+    plymouth_msg "Resetting termOS..."
+
+    # 1. Remove extra user-installed packages (default: enabled)
+    if [ "$EXTRAS" = remove-extras ]; then
+        prune_extra_packages || warn "package cleanup reported an error; continuing reset"
+    fi
+
+    # 2. Unmount any storage mounted inside /home, /root, /tmp, /var/tmp first
+    for d in /home /root /tmp /var/tmp; do
+        unmount_submounts "$d"
+    done
+    # Drop any /etc/fstab entries pointing under /home/
+    if [ -f /etc/fstab ] && grep -qE '^[[:space:]]*[^#[:space:]]+[[:space:]]+/home/' /etc/fstab; then
+        sed -i -E '/^[[:space:]]*[^#[:space:]]+[[:space:]]+\/home\//d' /etc/fstab || true
+    fi
+
+    # 3. Disable desktop services and delete all human user accounts & homes
+    say "Removing user accounts and home directories"
+    plymouth_msg "Resetting termOS: erasing user data..."
+    local -a users=()
+    local u uid svc
+    while IFS=: read -r u _ uid _; do
+        if [[ $uid =~ ^[0-9]+$ ]] && (( uid >= 1000 && uid != 65534 )); then
+            users+=("$u")
+        fi
+    done < /etc/passwd
+
+    for svc in /etc/systemd/system/graphical.target.wants/termos-desktop@*.service; do
+        [ -L "$svc" ] || [ -e "$svc" ] || continue
+        u=${svc##*termos-desktop@}
+        u=${u%.service}
+        rm -f "$svc"
+        if [[ -n $u && $u != root ]] && getent passwd "$u" >/dev/null 2>&1; then
+            local seen=0 existing
+            for existing in "${users[@]}"; do
+                [ "$existing" = "$u" ] && { seen=1; break; }
+            done
+            (( seen )) || users+=("$u")
+        fi
+    done
+
+    # Use userdel -f (without -r) so userdel cannot cross mountpoints; we wipe /home below safely.
+    for u in "${users[@]}"; do
+        userdel -f "$u" 2>/dev/null || true
+    done
+
+    wipe_dir_contents /home
+    wipe_dir_contents /root
+    passwd -l root >/dev/null 2>&1 || true
+
+    rm -rf /var/spool/mail/* /var/spool/cron/* 2>/dev/null || true
+    wipe_dir_contents /tmp
+    wipe_dir_contents /var/tmp
+
+    # 4. Clear lock-screen PINs, attempt counters, PAM faillock, sudo timestamps, unmanaged sudoers/sshd drop-ins
+    say "Clearing authentication and lock-screen state"
+    install -d -m 700 /var/lib/termos/lock
+    find /var/lib/termos/lock -mindepth 1 -delete 2>/dev/null || true
+    rm -rf /var/lib/faillock/* /run/faillock/* /var/db/sudo/* /run/sudo/* 2>/dev/null || true
+    clean_unmanaged_etc_dir /etc/sudoers.d 10-wheel 11-termos-helper 12-termos-setup
+    clean_unmanaged_etc_dir /etc/ssh/sshd_config.d
+
+    # 5. Wipe Wi-Fi, Bluetooth, Tailscale, and SSH server state
+    say "Resetting network, Bluetooth, VPN, and SSH state"
+    plymouth_msg "Resetting termOS: clearing network and settings..."
+    for d in /etc/NetworkManager/system-connections /var/lib/NetworkManager /var/lib/bluetooth /var/lib/tailscale; do
+        [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true
+    done
+    rm -f /etc/NetworkManager/conf.d/termos-wifi-powersave.conf
+
+    rm -f /etc/systemd/system/multi-user.target.wants/tailscaled.service
+    rm -f /etc/systemd/system/multi-user.target.wants/sshd.service
+    rm -f /etc/ssh/ssh_host_* 2>/dev/null || true
+
+    # 6. Restore system settings & identity to stock defaults (keep console-rotation: hardware quirk)
+    say "Restoring system settings"
+    local host
+    host=$(make_hostname)
+    printf '%s\n' "$host" > /etc/hostname
+    cat > /etc/hosts <<EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   $host
+EOF
+    rm -f /etc/machine-info
+
+    ln -snf /usr/share/zoneinfo/UTC /etc/localtime
+    printf 'KEYMAP=us\n' > /etc/vconsole.conf
+    install -d -m 755 /etc/termos
+    printf 'export XKB_DEFAULT_LAYOUT=us\n' > /etc/termos/session.env
+
+    cat > /etc/termos/power.conf <<'EOF'
+# termOS power profile (managed by Settings > Power; applied at boot)
+# PROFILE: power-saver | balanced | performance
+PROFILE=balanced
+# ACTIVE differs from PROFILE while automatic battery saver is on
+ACTIVE=balanced
+EOF
+    chmod 644 /etc/termos/power.conf
+
+    install -d -m 755 /etc/systemd/logind.conf.d
+    cat > /etc/systemd/logind.conf.d/termos.conf <<'EOF'
+# Tablet-friendly power button: short press suspends, long press (hold) still forces off.
+[Login]
+HandlePowerKey=suspend
+HandlePowerKeyLongPress=poweroff
+HandleLidSwitch=suspend
+EOF
+    chmod 644 /etc/systemd/logind.conf.d/termos.conf
+
+    # Fresh machine ID (termOS boot entries use fixed paths, not machine-id)
+    rm -f /etc/machine-id
+    systemd-machine-id-setup >/dev/null 2>&1 || : > /etc/machine-id
+
+    # 7. Clear logs, crash dumps, linger state, caches, and misc device state
+    say "Clearing logs and caches"
+    journalctl --relinquish-var >/dev/null 2>&1 || true
+    for d in /var/log/journal /var/log/audit /var/cache/pacman/pkg /var/cache/fontconfig \
+             /var/lib/systemd/coredump /var/lib/systemd/linger \
+             /var/lib/systemd/backlight /var/lib/systemd/rfkill /var/lib/upower /var/lib/colord; do
+        [ -d "$d" ] && find "$d" -mindepth 1 -delete 2>/dev/null || true
+    done
+    rm -f /var/log/*.log /var/log/*.old /var/log/btmp* /var/log/wtmp* /var/log/lastlog \
+          /var/lib/systemd/random-seed /var/lib/alsa/asound.state 2>/dev/null || true
+
+    # 8. Prepare temporary locked user and marker for Out-of-Box Setup on next boot
+    say "Preparing first-time setup"
+    if id "$SETUP_USER" >/dev/null 2>&1; then
+        userdel -f "$SETUP_USER" 2>/dev/null || true
+    fi
+    if getent group "$SETUP_USER" >/dev/null 2>&1; then
+        groupdel "$SETUP_USER" 2>/dev/null || true
+    fi
+    if ! useradd -r -M -d /run/termos-setup -s /usr/bin/nologin -G video,input,audio "$SETUP_USER"; then
+        warn "useradd for $SETUP_USER failed; retrying without private group"
+        useradd -r -M -N -d /run/termos-setup -s /usr/bin/nologin -G video,input,audio "$SETUP_USER" || true
+    fi
+    passwd -l "$SETUP_USER" >/dev/null 2>&1 || true
+
+    install -d -m 755 /etc/systemd/system/graphical.target.wants
+    ln -sf /etc/systemd/system/termos-setup.service \
+        /etc/systemd/system/graphical.target.wants/termos-setup.service
+    rm -rf /etc/systemd/system/getty@tty1.service.d
+    ln -sf /dev/null /etc/systemd/system/getty@tty1.service
+
+    # Mark setup as pending and disarm factory-reset
+    : > "$SETUP_PENDING"
+    chmod 600 "$SETUP_PENDING"
+    rm -f "$PENDING"
+
+    # Prevent graphical/setup units from starting during this reset boot's transition
+    : > "$HALT_MARK"
+
+    plymouth_msg "Resetting termOS: finishing up..."
+    sync
+    fstrim / >/dev/null 2>&1 || true
+    sync
+
+    if [ "$ACTION" = poweroff ]; then
+        say "Factory reset complete. Powering off."
+        plymouth_msg "Factory reset complete. Powering off..."
+        systemctl --no-block poweroff
+    else
+        say "Factory reset complete. Restarting into setup."
+        plymouth_msg "Factory reset complete. Restarting..."
+        systemctl --no-block reboot
+    fi
+    exit 0
+}
+
+interactive_cli() {
+    if [[ $EUID -ne 0 ]]; then
+        # Always require a fresh password prompt (don't reuse cached sudo timestamp)
+        exec sudo -k "$0" "$@"
+    fi
+    clear
+    printf '%sFactory reset termOS%s\n\n' "$c_bold" "$c_off"
+    cat <<EOF
+This will erase all user data and return termOS to a fresh setup state:
+  * All user accounts, files, SSH keys, browser data, and app settings
+  * Saved Wi-Fi networks, Bluetooth devices, Tailscale sign-in, and SSH server keys
+  * Lock-screen PIN, account password, and system settings (hostname, timezone, power)
+
+${c_ylw}${c_bold}Disclaimer:${c_off}
+  While factory reset attempts to remove all user data and settings on this device,
+  the only guaranteed way to return the storage to a completely clean state is to
+  reinstall termOS from the install USB.
+EOF
+
+    if termos-encrypt --status >/dev/null 2>&1; then
+        cat <<EOF
+
+${c_bold}Disk encryption (LUKS2):${c_off}
+  Disk encryption stays active across the reset. On the next start, your current
+  disk passphrase (or TPM2, if enabled) unlocks the disk to enter setup, where you
+  can set a new disk passphrase (using your current passphrase) and remove old
+  recovery keys.
+EOF
+    fi
+
+    echo
+    local ans extras=remove-extras action=reboot
+    if [ -r "$PKGLIST" ]; then
+        read -rp "Remove extra apps installed after setup? [Y/n] " ans
+        if [[ $ans =~ ^[Nn]$ ]]; then
+            extras=keep-extras
+            echo "  Note: keeping extra packages may leave behind package settings or data."
+        fi
+    else
+        extras=keep-extras
+        echo "Note: $PKGLIST is not present yet (run termos-update once more to enable"
+        echo "automatic removal of extra packages). Installed packages will be kept."
+    fi
+
+    echo
+    echo "After resetting:"
+    echo "  1) Restart and set up as new (default)"
+    echo "  2) Power off (ready for a new owner)"
+    read -rp "Choice [1]: " ans
+    [ "${ans:-1}" = 2 ] && action=poweroff
+
+    echo
+    printf '%sALL USER DATA ON THIS DEVICE WILL BE ERASED.%s\n' "$c_red$c_bold" "$c_off"
+    read -rp "Type RESET to continue: " ans
+    [ "$ans" = RESET ] || { echo "Cancelled. Nothing was changed."; exit 0; }
+
+    say "Arming factory reset and restarting..."
+    arm_reset "$action" "$extras"
+}
+
+case "${1:-}" in
+    -h|--help)
+        sed -n '2,9p' "$0"
+        exit 0 ;;
+    --arm)
+        shift
+        arm_reset "$@" ;;
+    --apply)
+        apply_reset ;;
+    "")
+        interactive_cli ;;
+    *)
+        die "usage: termos-factory-reset [--arm <reboot|poweroff> <remove-extras|keep-extras> | --apply]" ;;
+esac
