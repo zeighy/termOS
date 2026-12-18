@@ -1,0 +1,48 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <!-- termOS first-time setup (OOBE) compositor config:
+       minimal, locked-down labwc hosting only the setup wizard and squeekboard. -->
+  <core><gap>0</gap></core>
+
+  <theme>
+    <name>termOS</name>
+    <icon>Papirus-Dark</icon>
+    <titlebar>
+      <layout>icon:</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+    <cornerRadius>0</cornerRadius>
+    <font place="ActiveWindow"><name>Adwaita Sans</name><size>11</size><weight>bold</weight></font>
+    <font place="InactiveWindow"><name>Adwaita Sans</name><size>11</size></font>
+  </theme>
+
+  <touch mapToOutput="TERMOS_PANEL" mouseEmulation="no" />
+  <tablet mapToOutput="TERMOS_PANEL" />
+
+  <libinput>
+    <device category="touchpad">
+      <tap>yes</tap>
+      <disableWhileTyping>yes</disableWhileTyping>
+    </device>
+  </libinput>
+
+  <windowRules>
+    <windowRule identifier="termos-setup" type="normal">
+      <action name="SetDecorations" decorations="none" />
+      <action name="Maximize" />
+    </windowRule>
+  </windowRules>
+
+  <keyboard>
+    <keybind key="W-k"><action name="Execute" command="termos-osk toggle" /></keybind>
+    <keybind key="XF86MonBrightnessUp" allowWhenLocked="yes"><action name="Execute" command="termos-brightness up" /></keybind>
+    <keybind key="XF86MonBrightnessDown" allowWhenLocked="yes"><action name="Execute" command="termos-brightness down" /></keybind>
+    <keybind key="XF86AudioRaiseVolume" allowWhenLocked="yes"><action name="Execute" command="termos-volume up" /></keybind>
+    <keybind key="XF86AudioLowerVolume" allowWhenLocked="yes"><action name="Execute" command="termos-volume down" /></keybind>
+    <keybind key="XF86AudioMute" allowWhenLocked="yes"><action name="Execute" command="termos-volume mute" /></keybind>
+  </keyboard>
+
+  <mouse>
+    <context name="Client"><mousebind button="Left" action="Press"><action name="Focus" /></mousebind></context>
+  </mouse>
+</labwc_config>

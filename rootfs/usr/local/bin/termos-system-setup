@@ -11,6 +11,7 @@ esac
 [ -n "$now" ] && systemctl daemon-reload
 systemctl enable $now NetworkManager.service bluetooth.service termos-power.service \
     systemd-timesyncd.service fstrim.timer termos-console.service
+systemctl enable termos-factory-reset.service termos-setup.service
 if [ -f /etc/termos/secureboot/mok.key ]; then
     # shim + pacman hook manage the signed systemd-boot copy (grubx64.efi)
     systemctl disable systemd-boot-update.service >/dev/null 2>&1 || true

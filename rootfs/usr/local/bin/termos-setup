@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""termOS first-time setup (OOBE) after a factory reset.
+
+  termos-setup         touch-friendly GTK3 wizard (runs inside termos-setup-session)
+  termos-setup --cli   interactive console fallback on tty1 if Wayland cannot start
+"""
+import getpass
+import json
+import os
+import re
+import subprocess
+import sys
+import zoneinfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib", "termos"))
+from termosui import core  # noqa: E402
+
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+RESERVED_USERS = {"root", "nobody", "daemon", "bin", "sys", "termos-setup"}
+LAYOUTS = [
+    ("us", "English (US)"), ("gb", "English (UK)"), ("de", "German"), ("fr", "French"),
+    ("es", "Spanish"), ("it", "Italian"), ("pt", "Portuguese"), ("br", "Portuguese (Brazil)"),
+    ("ca", "French (Canada)"), ("ch", "Swiss"), ("be", "Belgian"), ("nl", "Dutch"),
+    ("se", "Swedish"), ("no", "Norwegian"), ("dk", "Danish"), ("fi", "Finnish"), ("pl", "Polish"),
+    ("cz", "Czech"), ("hu", "Hungarian"), ("ru", "Russian"), ("ua", "Ukrainian"), ("tr", "Turkish"),
+    ("jp", "Japanese"), ("latam", "Spanish (Latin America)"),
+]
+NON_LATIN_LAYOUTS = {"ru", "ua"}
+APPLY_HELPER = "/usr/local/bin/termos-setup-apply"
+
+
+def is_printable_ascii(val):
+    return all(0x20 <= ord(ch) <= 0x7E for ch in val)
+
+
+def check_pin(pin):
+    r = core.run(core.PIN_HELPER, "check", stdin=f"{pin}\n")
+    if r.returncode == 0:
+        return None
+    try:
+        return json.loads(r.stdout).get("error") or "Invalid PIN."
+    except ValueError:
+        return "Invalid PIN."
+
+
+def apply_setup(payload):
+    """Send setup payload to termos-setup-apply on stdin. Returns (ok, error)."""
+    argv = [APPLY_HELPER] if os.geteuid() == 0 else ["sudo", "-n", APPLY_HELPER]
+    # No short timeout: mkinitcpio -P may run when encrypted or changing console keymap
+    r = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
+                       errors="replace")
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        info = {}
+    if r.returncode == 0 and info.get("ok"):
+        return True, ""
+    return False, info.get("error") or (r.stderr or r.stdout).strip() or "Setup failed."
+
+
+def default_hostname():
+    h = core.hostname()
+    return h if HOST_RE.fullmatch(h) else "termOS"
+
+
+# ------------------------------------------------------------------ CLI fallback
+def run_cli():
+    print("\ntermOS First-Time Setup (console mode)\n")
+    host_default = default_hostname()
+    while True:
+        host = (input(f"Device name [{host_default}]: ").strip() or host_default)
+        if HOST_RE.fullmatch(host):
+            break
+        print("Use letters, digits and dashes (no spaces), up to 63 characters.")
+
+    while True:
+        username = (input("User name (lowercase) [term]: ").strip() or "term")
+        if USER_RE.fullmatch(username) and username not in RESERVED_USERS:
+            break
+        print("Use lowercase letters, digits, - and _, starting with a letter.")
+
+    while True:
+        pw1 = getpass.getpass(f"Password for {username}: ")
+        pw2 = getpass.getpass("Repeat password: ")
+        if pw1 and pw1 == pw2 and "\n" not in pw1:
+            break
+        print("Passwords were empty or did not match. Try again.")
+
+    while True:
+        pin1 = getpass.getpass("Lock-screen PIN (4-10 digits): ")
+        prob = check_pin(pin1)
+        if prob:
+            print(prob)
+            continue
+        pin2 = getpass.getpass("Repeat PIN: ")
+        if pin1 == pin2:
+            break
+        print("PINs did not match. Try again.")
+
+    zones = zoneinfo.available_timezones()
+    while True:
+        tz = (input("Time zone (e.g. America/New_York, Europe/Berlin) [UTC]: ").strip() or "UTC")
+        if tz in zones:
+            break
+        print("Unknown time zone. Try again or press Enter for UTC.")
+
+    xkb = (input("Keyboard layout (us, gb, de, fr, ...) [us]: ").strip() or "us")
+    if not re.fullmatch(r"[a-z]{2,8}(\([a-z0-9_-]+\))?", xkb):
+        xkb = "us"
+
+    luks_change = {"change": False}
+    encrypted, _ = core.disk_encrypted()
+    if encrypted:
+        ans = input("Change disk encryption (LUKS2) passphrase now? [y/N]: ").strip().lower()
+        if ans.startswith("y"):
+            cur = getpass.getpass("Current disk passphrase: ")
+            while True:
+                n1 = getpass.getpass("New disk passphrase (standard ASCII characters): ")
+                if not n1 or not is_printable_ascii(n1):
+                    print("Use standard printable ASCII characters so the boot prompt can accept it.")
+                    continue
+                n2 = getpass.getpass("Repeat new disk passphrase: ")
+                if n1 == n2:
+                    break
+                print("Passphrases did not match.")
+            wipe_rec = input("Remove old recovery keys? [Y/n]: ").strip().lower() != "n"
+            luks_change = {"change": True, "current": cur, "new": n1, "wipe_recovery": wipe_rec}
+
+    print("\nApplying setup...")
+    ok, err = apply_setup({
+        "hostname": host,
+        "username": username,
+        "password": pw1,
+        "pin": pin1,
+        "timezone": tz,
+        "xkb": xkb,
+        "luks_change": luks_change,
+    })
+    if not ok:
+        print(f"ERROR: {err}", file=sys.stderr)
+        input("Press Enter to try again...")
+        return 1
+    print("Setup complete. Starting lock screen...")
+    return 0
+
+
+# ------------------------------------------------------------------ GTK3 wizard
+def run_gui():
+    from gi.repository import Gtk  # noqa: E402
+    from termosui import netinfo, screens, ui, widgets  # noqa: E402
+
+    class SetupWindow(Gtk.ApplicationWindow):
+        def __init__(self):
+            super().__init__(title="termOS Setup")
+            self.set_default_size(900, 650)
+            self.set_icon_name("preferences-system")
+            self.encrypted, _ = core.disk_encrypted()
+            self.busy = False
+            self.data = {
+                "hostname": default_hostname(),
+                "username": "term",
+                "password": "",
+                "password2": "",
+                "pin": "",
+                "pin2": "",
+                "timezone": "UTC",
+                "xkb": "us",
+                "scale": "auto",
+                "luks_change": False,
+                "luks_current": "",
+                "luks_new": "",
+                "luks_new2": "",
+                "luks_wipe_recovery": True,
+            }
+            self.steps = [
+                self.display_step,
+                self.hostname_step,
+                self.account_step,
+                self.pin_step,
+                self.timezone_step,
+                self.wifi_step,
+            ]
+            if self.encrypted:
+                self.steps.append(self.encryption_step)
+            self.steps.append(self.summary_step)
+            self.at = 0
+            self.validator = None
+
+            outer = ui.vbox(0)
+
+            # Top utility bar: always gives touch users Rotate, OSK, and Power
+            top = ui.hbox(8)
+            top.set_border_width(10)
+            top.pack_start(ui.icon("settings", "accent"), False, False, 4)
+            top.pack_start(ui.label("Set up termOS", "row-label"), False, False, 4)
+            top.pack_end(ui.button(None, self.power_menu, "flat", icon_name="power", tip="Power"),
+                         False, False, 0)
+            top.pack_end(ui.button(None, lambda: core.spawn("termos-osk", "toggle"), "flat",
+                                   icon_name="keyboard", tip="On-screen keyboard"), False, False, 0)
+            outs_now = screens.connected()
+            if any(screens.is_builtin(o) for o in outs_now):
+                top.pack_end(ui.button(None, lambda: core.spawn("termos-rotate", "cw"), "flat",
+                                       icon_name="rotate", tip="Rotate 90°"), False, False, 0)
+            outer.pack_start(top, False, False, 0)
+
+            self.holder = ui.vbox(0)
+            outer.pack_start(self.holder, True, True, 0)
+
+            self.err_label = ui.label("", "error", xalign=0.5, wrap=True)
+            self.err_label.set_margin_start(16)
+            self.err_label.set_margin_end(16)
+            outer.pack_start(self.err_label, False, False, 4)
+
+            bar = ui.hbox(8)
+            bar.set_border_width(12)
+            self.back_btn = ui.button("Back", lambda: self.go(-1))
+            self.next_btn = ui.button("Next", lambda: self.go(1), "primary")
+            self.progress = ui.label("", "sub", xalign=0.5)
+            bar.pack_start(self.back_btn, False, False, 0)
+            bar.pack_start(self.progress, True, True, 0)
+            bar.pack_end(self.next_btn, False, False, 0)
+            outer.pack_start(bar, False, False, 0)
+
+            self.add(outer)
+            self.connect("delete-event", lambda _w, _e: True)   # keep wizard open until complete
+            self.show_step()
+
+        def power_menu(self):
+            dlg, area = ui.dialog(self, "Power", "Setup will resume the next time you switch the device on.")
+            line = ui.hbox(8)
+            line.set_homogeneous(True)
+            line.add(ui.button("Cancel", lambda: dlg.response(Gtk.ResponseType.CANCEL)))
+            line.add(ui.button("Restart", lambda: dlg.response(1), icon_name="restart"))
+            line.add(ui.button("Shut down", lambda: dlg.response(2), "danger", icon_name="power"))
+            area.pack_start(line, False, False, 6)
+            dlg.show_all()
+            resp = dlg.run()
+            dlg.destroy()
+            if resp == 1:
+                core.spawn("systemctl", "reboot")
+            elif resp == 2:
+                core.spawn("systemctl", "poweroff")
+
+        def show_error(self, msg=""):
+            self.err_label.set_text(msg)
+
+        def go(self, delta):
+            if self.busy:
+                return
+            self.show_error("")
+            if delta > 0 and self.validator:
+                err = self.validator()
+                if err:
+                    self.show_error(err)
+                    return
+            if self.at + delta >= len(self.steps):
+                self.finish()
+                return
+            self.at = max(0, self.at + delta)
+            self.show_step()
+
+        def show_step(self):
+            ui.clear(self.holder)
+            self.validator = None
+            self.show_error("")
+            page = ui.Page(660)
+            self.steps[self.at](page)
+            self.holder.pack_start(page.widget, True, True, 0)
+            self.holder.show_all()
+            last = len(self.steps) - 1
+            self.back_btn.set_sensitive(self.at > 0 and not self.busy)
+            self.next_btn.set_sensitive(not self.busy)
+            self.next_btn.label_widget.set_text("Finish setup" if self.at == last else "Next")
+            self.progress.set_text(f"{self.at + 1} of {len(self.steps)}")
+
+        @staticmethod
+        def intro(p, icon, title, text):
+            p.box.pack_start(ui.icon(icon, "hero", "accent"), False, False, 10)
+            p.box.pack_start(ui.label(title, "title", xalign=0.5, wrap=True), False, False, 4)
+            sub = ui.label(text, "sub", xalign=0.5, wrap=True)
+            sub.set_justify(Gtk.Justification.CENTER)
+            p.box.pack_start(sub, False, False, 4)
+
+        def apply_live_keyboard(self, xkb):
+            self.data["xkb"] = xkb
+            # Keep a Latin layout active during setup so [a-z] usernames and ASCII
+            # passphrases can always be typed; non-Latin layouts apply once setup finishes.
+            live_xkb = "us" if xkb.split("(")[0] in NON_LATIN_LAYOUTS else xkb
+            env_path = os.path.join(core.HOME, "labwc", "environment")
+            try:
+                core.write_atomic(env_path, f"XKB_DEFAULT_LAYOUT={live_xkb}\n")
+                if os.environ.get("LABWC_PID"):
+                    core.run("labwc", "--reconfigure")
+            except OSError:
+                pass
+
+        # ---- Step 1: Display scale & keyboard layout ----------------------
+        def display_step(self, p):
+            self.intro(p, "monitor", "Welcome to termOS",
+                       "Pick a screen size that is easy to read and tap, and choose your keyboard layout.")
+            outs = screens.connected()
+            if outs:
+                out = next((o for o in outs if screens.is_builtin(o)), outs[0])
+                name, auto = out["name"], screens.auto_scale(out)
+                options = [("auto", auto, f"Automatic ({round(auto * 100)} %)")]
+                options += [(s, float(s), f"{round(float(s) * 100)} %") for s in ("1", "1.25", "1.5", "1.75", "2")]
+                p.section("Size of text and buttons")
+                buttons = {}
+
+                def choose(key, value):
+                    if core.run("wlr-randr", "--output", name, "--scale", f"{value:g}").returncode == 0:
+                        screens.save(name, scale=key)
+                        self.data["scale"] = key
+                        for k, b in buttons.items():
+                            ui.set_class(b, "primary", k == key)
+
+                for key, value, text in options:
+                    b = ui.button(text, lambda k=key, v=value: choose(k, v))
+                    ui.set_class(b, "primary", key == self.data["scale"])
+                    buttons[key] = b
+                    p.add(b)
+
+            p.section("Keyboard layout")
+            opts = list(LAYOUTS)
+            if self.data["xkb"] not in dict(opts):
+                opts.append((self.data["xkb"], self.data["xkb"]))
+            p.row("Hardware keyboard", ui.combo(opts, self.data["xkb"], self.apply_live_keyboard),
+                  "Tap the keyboard icon at the top right for the on-screen keyboard")
+
+        # ---- Step 2: Device name ------------------------------------------
+        def hostname_step(self, p):
+            self.intro(p, "info", "Name this device",
+                       "This name identifies the device on your network and in SSH.")
+            p.section("Device name")
+            entry = Gtk.Entry(text=self.data["hostname"], placeholder_text="termOS-device")
+            entry.connect("changed", lambda e: self.data.__setitem__("hostname", e.get_text().strip()))
+            entry.connect("activate", lambda _e: self.go(1))
+            p.add(entry)
+            p.note("Use letters, digits and dashes (no spaces), up to 63 characters.")
+
+            def validate():
+                val = entry.get_text().strip()
+                if not HOST_RE.fullmatch(val):
+                    return "Use letters, digits and dashes (no spaces), up to 63 characters."
+                self.data["hostname"] = val
+                return None
+            self.validator = validate
+
+        # ---- Step 3: Account (username + password) ------------------------
+        def account_step(self, p):
+            self.intro(p, "account", "Create your account",
+                       "Choose a user name and an account password (used for sudo and if you forget your PIN).")
+            p.section("Account")
+            user_e = Gtk.Entry(text=self.data["username"], placeholder_text="term")
+            user_e.connect("changed", lambda e: self.data.__setitem__("username", e.get_text().strip()))
+            p.row("User name", user_e, "Lowercase letters, digits, - and _")
+
+            pw1 = widgets.secret_entry("Account password")
+            pw1.set_text(self.data["password"])
+            pw1.connect("changed", lambda e: self.data.__setitem__("password", e.get_text()))
+            pw2 = widgets.secret_entry("Repeat account password")
+            pw2.set_text(self.data["password2"])
+            pw2.connect("changed", lambda e: self.data.__setitem__("password2", e.get_text()))
+            pw2.connect("activate", lambda _e: self.go(1))
+
+            show_btn = ui.button("Show passwords", None)
+
+            def toggle_show():
+                vis = not pw1.get_visibility()
+                pw1.set_visibility(vis)
+                pw2.set_visibility(vis)
+                show_btn.label_widget.set_text("Hide passwords" if vis else "Show passwords")
+            show_btn.connect("clicked", lambda _b: toggle_show())
+
+            p.add(pw1)
+            p.add(pw2)
+            p.add(show_btn)
+
+            def validate():
+                u = user_e.get_text().strip()
+                p1, p2 = pw1.get_text(), pw2.get_text()
+                if not USER_RE.fullmatch(u) or u in RESERVED_USERS:
+                    return "User name must be lowercase letters, digits, - or _, starting with a letter."
+                if not p1:
+                    return "Enter an account password."
+                if "\n" in p1 or "\r" in p1:
+                    return "Password cannot contain line breaks."
+                if p1 != p2:
+                    return "The passwords do not match."
+                self.data["username"] = u
+                self.data["password"] = p1
+                self.data["password2"] = p2
+                return None
+            self.validator = validate
+
+        # ---- Step 4: Lock-screen PIN --------------------------------------
+        def pin_step(self, p):
+            self.intro(p, "lock", "Choose a lock-screen PIN",
+                       "Your PIN unlocks the device at every start and after sleep.")
+            p.section("PIN (4 to 10 digits)")
+            pin1 = widgets.secret_entry("PIN (4 to 10 digits)", digits=True)
+            pin1.set_text(self.data["pin"])
+            pin1.connect("changed", lambda e: self.data.__setitem__("pin", e.get_text().strip()))
+            pin2 = widgets.secret_entry("Repeat PIN", digits=True)
+            pin2.set_text(self.data["pin2"])
+            pin2.connect("changed", lambda e: self.data.__setitem__("pin2", e.get_text().strip()))
+            pin2.connect("activate", lambda _e: self.go(1))
+            p.add(pin1)
+            p.add(pin2)
+            p.note("Don't use a single repeated digit or a simple sequence like 1234. "
+                   "If you forget the PIN, your account password always unlocks the device.")
+
+            def validate():
+                v1, v2 = pin1.get_text().strip(), pin2.get_text().strip()
+                prob = check_pin(v1)
+                if prob:
+                    return prob
+                if v1 != v2:
+                    return "The PINs do not match."
+                self.data["pin"] = v1
+                self.data["pin2"] = v2
+                return None
+            self.validator = validate
+
+        # ---- Step 5: Time zone --------------------------------------------
+        def timezone_step(self, p):
+            self.intro(p, "clock", "Where are you?", "So the clock shows the right time.")
+            p.section()
+            p.add(widgets.TimezonePicker(
+                on_select=lambda tz: self.data.__setitem__("timezone", tz),
+                initial=self.data["timezone"],
+            ))
+
+        # ---- Step 6: Wi-Fi (optional) -------------------------------------
+        def wifi_step(self, p):
+            self.intro(p, "wifi", "Connect to Wi-Fi",
+                       "Optional — you can skip this and connect later in Settings.")
+            p.section()
+            p.add(widgets.WifiList())
+
+        # ---- Step 7 (conditional): Disk encryption (LUKS2) ----------------
+        def encryption_step(self, p):
+            self.intro(p, "shield", "Disk encryption (LUKS2)",
+                       "Disk encryption is active on this device. You can set a new disk passphrase "
+                       "and remove old recovery keys now, or keep the current one.")
+            p.section("Disk passphrase")
+            fields_box = ui.vbox(8)
+
+            cur_e = widgets.secret_entry("Current disk passphrase")
+            cur_e.set_text(self.data["luks_current"])
+            cur_e.connect("changed", lambda e: self.data.__setitem__("luks_current", e.get_text()))
+            new_e = widgets.secret_entry("New disk passphrase")
+            new_e.set_text(self.data["luks_new"])
+            new_e.connect("changed", lambda e: self.data.__setitem__("luks_new", e.get_text()))
+            new2_e = widgets.secret_entry("Repeat new disk passphrase")
+            new2_e.set_text(self.data["luks_new2"])
+            new2_e.connect("changed", lambda e: self.data.__setitem__("luks_new2", e.get_text()))
+            wipe_cb = Gtk.CheckButton.new_with_label("Remove old recovery keys")
+            wipe_cb.set_active(self.data["luks_wipe_recovery"])
+            wipe_cb.connect("toggled", lambda cb: self.data.__setitem__("luks_wipe_recovery", cb.get_active()))
+
+            for w in (cur_e, new_e, new2_e, wipe_cb):
+                fields_box.pack_start(w, False, False, 0)
+
+            def toggled(on):
+                self.data["luks_change"] = on
+                fields_box.set_sensitive(on)
+                fields_box.set_opacity(1.0 if on else 0.45)
+
+            p.row("Change disk passphrase", ui.switch(self.data["luks_change"], toggled),
+                  "Recommended if this device had a previous owner")
+            p.add(fields_box)
+            toggled(self.data["luks_change"])
+            p.note("Use standard ASCII characters (letters, numbers, symbols) so the boot prompt "
+                   "can always accept it. Changing the passphrase removes all previous passphrases. "
+                   "You can also manage keys and TPM2 unlock later in Settings › Lock screen.")
+
+            def validate():
+                if not self.data["luks_change"]:
+                    return None
+                c, n1, n2 = cur_e.get_text(), new_e.get_text(), new2_e.get_text()
+                if not c:
+                    return "Enter the current disk passphrase."
+                if not n1:
+                    return "Enter a new disk passphrase."
+                if not is_printable_ascii(n1):
+                    return "Use standard ASCII characters (letters, numbers, symbols) for the disk passphrase."
+                if n1 != n2:
+                    return "The new disk passphrases do not match."
+                self.data["luks_current"] = c
+                self.data["luks_new"] = n1
+                self.data["luks_new2"] = n2
+                return None
+            self.validator = validate
+
+        # ---- Step 8: Review & Finish --------------------------------------
+        def summary_step(self, p):
+            self.intro(p, "check", "Ready to finish",
+                       "Review your choices below, then tap Finish setup to create your account.")
+            p.section("Summary")
+            layout_name = dict(LAYOUTS).get(self.data["xkb"], self.data["xkb"])
+            scale_txt = "Automatic" if self.data["scale"] == "auto" else f"{round(float(self.data['scale']) * 100)} %"
+            wifi_name = netinfo.status().get("name") or "Not connected"
+            rows = [
+                ("Device name", self.data["hostname"]),
+                ("User name", self.data["username"]),
+                ("Time zone", self.data["timezone"].replace("_", " ")),
+                ("Keyboard layout", layout_name),
+                ("Screen size", scale_txt),
+                ("Network", wifi_name),
+            ]
+            if self.encrypted:
+                luks_txt = "Change passphrase" if self.data["luks_change"] else "Keep current passphrase"
+                if self.data["luks_change"] and self.data["luks_wipe_recovery"]:
+                    luks_txt += " (remove old recovery keys)"
+                rows.append(("Disk encryption", luks_txt))
+            for k, v in rows:
+                p.row(k, ui.label(v, "sub", wrap=True, xalign=1.0))
+
+        def finish(self):
+            self.busy = True
+            self.back_btn.set_sensitive(False)
+            self.next_btn.set_sensitive(False)
+            self.next_btn.label_widget.set_text("Setting up…")
+            self.show_error("")
+
+            payload = {
+                "hostname": self.data["hostname"],
+                "username": self.data["username"],
+                "password": self.data["password"],
+                "pin": self.data["pin"],
+                "timezone": self.data["timezone"],
+                "xkb": self.data["xkb"],
+                "luks_change": {
+                    "change": bool(self.data["luks_change"]),
+                    "current": self.data["luks_current"],
+                    "new": self.data["luks_new"],
+                    "wipe_recovery": bool(self.data["luks_wipe_recovery"]),
+                } if self.encrypted else {"change": False},
+            }
+
+            def done(result):
+                ok, err = result or (False, "Setup failed.")
+                if ok:
+                    self.destroy()
+                    return
+                self.busy = False
+                self.back_btn.set_sensitive(True)
+                self.next_btn.set_sensitive(True)
+                self.next_btn.label_widget.set_text("Finish setup")
+                self.show_error(err)
+
+            ui.background(lambda: apply_setup(payload), done)
+
+    return ui.main("Setup", SetupWindow, "termos-setup")
+
+
+if __name__ == "__main__":
+    if "--cli" in sys.argv[1:]:
+        sys.exit(run_cli())
+    sys.exit(run_gui())

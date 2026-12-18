@@ -1,0 +1,36 @@
+[Unit]
+Description=termOS first-time setup
+ConditionPathExists=/var/lib/termos/setup-pending
+ConditionPathExists=!/run/termos-reset-halting
+ConditionPathExists=/dev/tty0
+After=systemd-user-sessions.service plymouth-quit-wait.service getty@tty1.service systemd-logind.service dbus.socket NetworkManager.service termos-pin.socket
+Wants=dbus.socket systemd-logind.service NetworkManager.service termos-pin.socket
+Conflicts=getty@tty1.service
+Before=graphical.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=termos-setup
+PAMName=login
+RuntimeDirectory=termos-setup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+WorkingDirectory=/run/termos-setup
+ExecStart=/usr/local/bin/termos-setup-session
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_CLASS=user HOME=/run/termos-setup
+UtmpIdentifier=tty1
+UtmpMode=user
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

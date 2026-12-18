@@ -163,8 +163,8 @@ if [ -r /var/lib/termos/managed-files ]; then
         [[ -n $rel && $rel != /* && ! $rel =~ (^|/)\.\.(/|$) ]] || continue
         case $rel in
             etc/skel/*|etc/termos/power.conf|etc/termos/source|etc/termos/version|\
-            etc/termos/console-rotation|etc/termos/session.env|etc/termos/update.pub|\
-            etc/termos/secureboot/*|etc/systemd/logind.conf.d/termos.conf) continue ;;
+            etc/termos/packages.x86_64|etc/termos/console-rotation|etc/termos/session.env|\
+            etc/termos/update.pub|etc/termos/secureboot/*|etc/systemd/logind.conf.d/termos.conf) continue ;;
             etc/systemd/system/*)
                 sudo systemctl disable --now "${rel##*/}" 2>/dev/null || true ;;
         esac
@@ -175,6 +175,7 @@ if [ -r /var/lib/termos/managed-files ]; then
     done < <(comm -23 "$tmp/old-managed-files" "$tmp/managed-files")
 fi
 sudo install -Dm644 "$tmp/managed-files" /var/lib/termos/managed-files
+sudo install -Dm644 "$tmp/tree/packages.x86_64" /etc/termos/packages.x86_64
 
 say "Enabling system services"
 sudo /usr/local/bin/termos-system-setup --now || die "setting up the system services failed"

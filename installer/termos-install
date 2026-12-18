@@ -557,6 +557,7 @@ sed -i 's/relatime/noatime/' "$MNT/etc/fstab"
 cp -a "$ROOTFS/." "$MNT/"
 chmod 0440 "$MNT"/etc/sudoers.d/*
 cp "$TERMOS/version" "$MNT/etc/termos/version" 2>/dev/null || true
+install -Dm644 "$PKGLIST" "$MNT/etc/termos/packages.x86_64"
 chmod 0755 "$MNT"/usr/local/bin/*   # archiso resets the modes of files on the ISO
 # record shipped files so future termos-update runs can clean up removed ones
 install -d -m755 "$MNT/var/lib/termos"

@@ -14,8 +14,13 @@ class Welcome(Gtk.ApplicationWindow):
         super().__init__(title="Welcome")
         self.set_default_size(760, 620)
         self.set_icon_name("preferences-system")
-        self.steps = [self.scale_step, self.wifi_step, self.timezone_step,
-                      self.tailscale_step, self.host_step, self.done_step]
+        post_oobe = (os.path.exists(os.path.join(core.CFG, "setup-done"))
+                     and not os.path.exists(os.path.join(core.CFG, "welcome-done")))
+        if post_oobe:
+            self.steps = [self.tailscale_step, self.host_step, self.done_step]
+        else:
+            self.steps = [self.scale_step, self.wifi_step, self.timezone_step,
+                          self.tailscale_step, self.host_step, self.done_step]
         self.at = 0
         outer = ui.vbox(0)
         self.holder = ui.vbox(0)
